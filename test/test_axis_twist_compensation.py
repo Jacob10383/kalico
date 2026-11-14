@@ -834,6 +834,51 @@ def test_round_bed_mesh_bounds(setup):
     assert layout.settings["round_probe_count"] == 5
 
 
+def test_base_section_sets_how_calibration_retries_bad_probes(setup):
+    printer, _, _ = setup
+    printer.objects["gcode_macro"] = SimpleNamespace(
+        load_template=lambda config, option, default: config.getscript(
+            option, default
+        )[1]
+    )
+    retry = {
+        "bad_probe_strategy": "circle",
+        "bad_probe_retries": "4",
+        "retry_speed": "20",
+        "pattern_spacing": "3",
+        "nozzle_scrubber_gcode": "CLEAN RETURN=1",
+        "scrubbing_frequency": "2",
+    }
+    parser = configparser.RawConfigParser()
+    parser.read_dict(
+        {
+            "axis_twist_compensation": {
+                "mesh_min": "10, 10",
+                "mesh_max": "100, 100",
+                **retry,
+            },
+            "axis_twist_compensation target": {},
+        }
+    )
+    access = {}
+    # Without a saved map nothing else reads the base section.
+    printer.objects["axis_twist_compensation"] = twist.load_config(
+        ConfigWrapper(printer, parser, access, "axis_twist_compensation")
+    )
+    assert set(retry) <= {option for _section, option in access}
+
+    compensation = twist.load_config_prefix(
+        ConfigWrapper(printer, parser, {}, "axis_twist_compensation target")
+    )
+    compensation.handle_connect()
+    policy = compensation.calibration.helper.retry_policy_factory._defaults
+    assert policy.bad_probe_strategy is probe.RetryStrategy.CIRCLE
+    assert (policy.bad_probe_retries, policy.retry_speed) == (4, 20.0)
+    assert policy.pattern_spacing == 3.0
+    assert policy.scrubber.config.template == "CLEAN RETURN=1"
+    assert policy.scrubber.config._cfg_scrubbing_frequency == 2
+
+
 @pytest.mark.parametrize(
     "macro_kind, source, queued_input, outcome",
     [

@@ -163,6 +163,7 @@ class _CalibrationConfig:
             "getlists",
             "getintlist",
             "getfloatlist",
+            "getscript",
         )
         if name not in option_getters:
             return getattr(self.config, name)
@@ -190,6 +191,15 @@ _MOVEMENT_OPTIONS = (
     "alternate_probe_direction",
     "start_reverse",
 )
+# A calibration retries bad probes with these, as BED_MESH_CALIBRATE does.
+_RETRY_OPTIONS = (
+    "retry_speed",
+    "bad_probe_strategy",
+    "bad_probe_retries",
+    "pattern_spacing",
+    "nozzle_scrubber_gcode",
+    "scrubbing_frequency",
+)
 _SHARED_OPTIONS = (
     "reference_probe",
     "mesh_min",
@@ -203,6 +213,7 @@ _SHARED_OPTIONS = (
     "bicubic_tension",
     "use_probe_xy_offsets",
     *_MOVEMENT_OPTIONS,
+    *_RETRY_OPTIONS,
 )
 
 
