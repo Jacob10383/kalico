@@ -22,7 +22,8 @@ def uses_bed_mesh_bounds(config):
     The target probe reaches all of it, and the nozzle reaches the bed.
     """
     return config.has_section("bed_mesh") and all(
-        config.get(option, None) is None for option in _BOUND_OPTIONS
+        config.get(option, None, note_valid=False) is None
+        for option in _BOUND_OPTIONS
     )
 
 
@@ -92,7 +93,9 @@ class CompensationMesh:
             self.settings.update(probe_count=(x_count, y_count))
         else:
             if not self.from_bed_mesh:
-                self.settings.update(mesh_radius=self.radius, mesh_origin=origin)
+                self.settings.update(
+                    mesh_radius=self.radius, mesh_origin=origin
+                )
             self.settings.update(round_probe_count=x_count)
         self.points = []
         self.indices = []
@@ -172,10 +175,13 @@ class _CalibrationConfig:
             source = self.config
             # Explicit rectangular bounds replace a base circular layout.
             rectangular = option == "mesh_radius" and any(
-                self.config.get(key, None) is not None
+                self.config.get(key, None, note_valid=False) is not None
                 for key in ("mesh_min", "mesh_max")
             )
-            if not rectangular and self.config.get(option, None) is None:
+            if (
+                not rectangular
+                and self.config.get(option, None, note_valid=False) is None
+            ):
                 source = self.base
             return getattr(source, name)(option, *args, **kwargs)
 
@@ -191,15 +197,6 @@ _MOVEMENT_OPTIONS = (
     "alternate_probe_direction",
     "start_reverse",
 )
-# A calibration retries bad probes with these, as BED_MESH_CALIBRATE does.
-_RETRY_OPTIONS = (
-    "retry_speed",
-    "bad_probe_strategy",
-    "bad_probe_retries",
-    "pattern_spacing",
-    "nozzle_scrubber_gcode",
-    "scrubbing_frequency",
-)
 _SHARED_OPTIONS = (
     "reference_probe",
     "mesh_min",
@@ -213,7 +210,8 @@ _SHARED_OPTIONS = (
     "bicubic_tension",
     "use_probe_xy_offsets",
     *_MOVEMENT_OPTIONS,
-    *_RETRY_OPTIONS,
+    # How a calibration retries bad probes, overriding the probe's settings.
+    *probe_module.RETRY_OPTIONS,
 )
 
 

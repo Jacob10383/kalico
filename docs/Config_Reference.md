@@ -2627,6 +2627,11 @@ z_offset:
 #   If set to a positive number, N, the nozzle_scrubber_gcode will be invoked
 #   after every Nth bad probe. 1 will run the scrubber after every bad probe.
 #   0 will disable scrubbing. The default is 0.
+# Commands that probe several points, such as BED_MESH_CALIBRATE,
+# Z_TILT_ADJUST and AXIS_TWIST_COMPENSATION_CALIBRATE, retry bad probes with
+# these options from the probe they use. Their own config section may set
+# any of them to override the probe's value; nozzle_scrubber_gcode and
+# scrubbing_frequency are taken together.
 ```
 
 It is also possible to create named probes.
@@ -2971,6 +2976,14 @@ See the [Axis Twist Compensation Guide](Axis_Twist_Compensation.md).
 #   Non-probing movement speed (mm/s) and clearance height (mm).
 #horizontal_z_clearance:
 #   Optional lift distance relative to the previous measured position.
+#bad_probe_strategy:
+#bad_probe_retries:
+#retry_speed:
+#pattern_spacing:
+#nozzle_scrubber_gcode:
+#scrubbing_frequency:
+#   How calibration retries bad probes. See the probe section for details.
+#   The default is the value set in the probe's section.
 
 #[axis_twist_compensation probe_name]
 #reference_probe: another_probe

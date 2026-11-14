@@ -81,6 +81,9 @@ class _FakeConfig:
     def get_printer(self):
         return self._printer
 
+    def get(self, name, default=None, **_):
+        return self._values.get(name, default)
+
     def getfloat(self, name, default=None, **_):
         return float(self._values.get(name, default))
 

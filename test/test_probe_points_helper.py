@@ -174,3 +174,26 @@ def test_failed_probe_completes_after_session_cleanup(
     assert completion.test() and completion.wait() is None
     assert sessions == expected_sessions
     assert helper._active_retry_session is None
+
+
+def test_probing_retries_the_way_the_probe_is_configured(probing):
+    config, hardware, _sessions = probing
+    printer = config.get_printer()
+    parser = configparser.RawConfigParser()
+    parser.read_dict({"hardware": {"bad_probe_strategy": "circle"}})
+    hardware.retry_policy_factory = probe.RetryPolicyFactory(
+        ConfigWrapper(printer, parser, {}, "hardware")
+    )
+    strategies = []
+
+    def run_probe(command, retry):
+        strategies.append(retry.retry_policy.bad_probe_strategy)
+        return [20, 20, 0.25]
+
+    hardware.run_probe = run_probe
+    helper = probe.ProbePointsHelper(config, None, default_points=[(20, 20)])
+    gcode = printer.lookup_object("gcode")
+    gcode.register_command("MEASURE", helper.start_probe)
+    gcode.run_script("MEASURE")
+    gcode.run_script("MEASURE BAD_PROBE_STRATEGY=retry")
+    assert strategies == [probe.RetryStrategy.CIRCLE, probe.RetryStrategy.RETRY]

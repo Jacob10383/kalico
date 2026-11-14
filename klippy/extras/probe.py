@@ -9,7 +9,7 @@ import contextlib
 import inspect
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import NamedTuple, Optional, Protocol, Union, cast
 
@@ -83,6 +83,16 @@ class RetryPolicy:
     scrubber: GcodeNozzleScrubber
 
 
+_SCRUBBER_OPTIONS = ("nozzle_scrubber_gcode", "scrubbing_frequency")
+RETRY_OPTIONS = (
+    "retry_speed",
+    "bad_probe_strategy",
+    "bad_probe_retries",
+    "pattern_spacing",
+    *_SCRUBBER_OPTIONS,
+)
+
+
 class RetryPolicyFactory:
     def __init__(self, config: ConfigWrapper):
         speed = config.getfloat("speed", 5.0, above=0.0)
@@ -104,15 +114,41 @@ class RetryPolicyFactory:
             pattern_spacing=config.getfloat("pattern_spacing", 2.0, above=0.0),
             scrubber=GcodeNozzleScrubber(config),
         )
+        self._configured = frozenset(
+            option
+            for option in RETRY_OPTIONS
+            if config.get(option, None, note_valid=False) is not None
+        )
+
+    def _inherit(self, parent: Optional[RetryPolicyFactory]) -> RetryPolicy:
+        """Take the options this section leaves unset from the probe's
+        section, so a multi-point command retries the way the probe does."""
+        own = self._defaults
+        if parent is None:
+            return own
+        taken = parent._configured - self._configured
+        scrubber = set(_SCRUBBER_OPTIONS)
+        if self._configured & scrubber:
+            # The scrubber's G-code and frequency come from one section.
+            taken -= scrubber
+        changes = {
+            option: getattr(parent._defaults, option)
+            for option in taken - scrubber
+        }
+        if taken & scrubber:
+            changes["scrubber"] = parent._defaults.scrubber
+        return replace(own, **changes)
 
     def customize(
         self,
         gcmd: GCodeCommand,
         strategy: Optional[RetryStrategy] = None,
+        parent: Optional[RetryPolicyFactory] = None,
     ) -> RetryPolicy:
         """Create a policy from the config values updated by a GCode command.
-        A strategy override takes precedence over BAD_PROBE_STRATEGY."""
-        defaults = self._defaults
+        A strategy override takes precedence over BAD_PROBE_STRATEGY.
+        Options unset here come from parent, the probe's own factory."""
+        defaults = self._inherit(parent)
         if strategy is None:
             strategy_name = gcmd.get(
                 "BAD_PROBE_STRATEGY", defaults.bad_probe_strategy.name
@@ -121,16 +157,23 @@ class RetryPolicyFactory:
         max_retries = None
         if strategy is RetryStrategy.CIRCLE:
             max_retries = MAX_CIRCLE_RETRIES
+        retries = gcmd.get_int(
+            "BAD_PROBE_RETRIES",
+            defaults.bad_probe_retries,
+            minval=0,
+            maxval=max_retries,
+        )
+        # The strategy and count may each come from a different place.
+        if max_retries is not None and retries > max_retries:
+            raise gcmd.error(
+                f"bad_probe_retries of {retries} is more than the"
+                f" {max_retries} the circle strategy allows"
+            )
         return RetryPolicy(
             retry_speed=gcmd.get_float(
                 "RETRY_SPEED", defaults.retry_speed, above=0.0
             ),
-            bad_probe_retries=gcmd.get_int(
-                "BAD_PROBE_RETRIES",
-                defaults.bad_probe_retries,
-                minval=0,
-                maxval=max_retries,
-            ),
+            bad_probe_retries=retries,
             bad_probe_strategy=strategy,
             pattern_spacing=gcmd.get_float(
                 "PATTERN_SPACING", defaults.pattern_spacing, above=0.0
@@ -1241,12 +1284,15 @@ class ProbePointsHelper:
     def _start_probe(self, gcmd: GCodeCommand):
         self._completion_result = None
         self._cancelled = False
-        self._active_retry_session = RetrySession(
-            self.retry_policy_factory.customize(gcmd), gcmd
-        )
         # Lookup objects
         plist = ProbeList.get_list(self.printer)
         probe = plist.get_command_probe(gcmd)
+        self._active_retry_session = RetrySession(
+            self.retry_policy_factory.customize(
+                gcmd, parent=getattr(probe, "retry_policy_factory", None)
+            ),
+            gcmd,
+        )
         method = gcmd.get("METHOD", "automatic").lower()
 
         self.results = []

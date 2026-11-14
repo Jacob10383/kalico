@@ -404,9 +404,9 @@ This taps the nozzle until it reports 3 successful probes in a row, proving that
 
 **Use the CIRCLE strategy for meshing**
 ```
-BED_MESH STRATEGY=CIRCLE
+bad_probe_strategy: circle
 ```
-The circle strategy is a feature of `[probe]`. When the load cell probe detects a fouled probe it will move to an adjacent location in a circle pattern. For bed mesh this slight position offset is far less critical than using a fouled probe. Re-probing into a fouled location is unlikely to succeed and can cause the meshing operation to fail.
+Set this in the probe's config section; bed mesh and the other commands that probe several points use it too. When the load cell probe detects a fouled probe it will move to an adjacent location in a circle pattern. For bed mesh this slight position offset is far less critical than using a fouled probe. Re-probing into a fouled location is unlikely to succeed and can cause the meshing operation to fail.
 
 ## Advanced Configuration
 
