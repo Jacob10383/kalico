@@ -12,21 +12,39 @@ from . import probe as probe_module
 MESH_VERSION = 1
 
 
+_BOUND_OPTIONS = ("mesh_radius", "mesh_min", "mesh_max")
+
+
+def uses_bed_mesh_bounds(config):
+    """Whether the layout takes its bounds from [bed_mesh].
+
+    A section without bounds of its own measures the area [bed_mesh] probes.
+    The target probe reaches all of it, and the nozzle reaches the bed.
+    """
+    return config.has_section("bed_mesh") and all(
+        config.get(option, None) is None for option in _BOUND_OPTIONS
+    )
+
+
 class CompensationMesh:
     """Calibration layout and interpolation, independent of bed leveling."""
 
     def __init__(self, config):
-        self.radius = config.getfloat("mesh_radius", None, above=0.0)
+        # Only the bounds come from [bed_mesh]; the point count stays this
+        # section's own.
+        self.from_bed_mesh = uses_bed_mesh_bounds(config)
+        bounds = config.getsection("bed_mesh") if self.from_bed_mesh else config
+        self.radius = bounds.getfloat("mesh_radius", None, above=0.0)
         if self.radius is None:
-            minimum = config.getfloatlist("mesh_min", count=2)
-            maximum = config.getfloatlist("mesh_max", count=2)
+            minimum = bounds.getfloatlist("mesh_min", count=2)
+            maximum = bounds.getfloatlist("mesh_max", count=2)
             x_count, y_count = bed_mesh.parse_config_pair(
                 config, "probe_count", 3, minval=3
             )
             origin = (0.0, 0.0)
         else:
             self.radius = math.floor(self.radius * 10) / 10
-            origin = config.getfloatlist("mesh_origin", (0.0, 0.0), count=2)
+            origin = bounds.getfloatlist("mesh_origin", (0.0, 0.0), count=2)
             x_count = y_count = config.getint("round_probe_count", 5, minval=3)
             if not x_count & 1:
                 raise config.error("round_probe_count must be odd")
@@ -66,18 +84,16 @@ class CompensationMesh:
             "algorithm": config.get("algorithm", "lagrange").strip().lower(),
             "bicubic_tension": self.params["tension"],
         }
+        # Bounds taken from [bed_mesh] are not saved, so the next calibration
+        # follows [bed_mesh] again.
         if self.radius is None:
-            self.settings.update(
-                mesh_min=minimum,
-                mesh_max=maximum,
-                probe_count=(x_count, y_count),
-            )
+            if not self.from_bed_mesh:
+                self.settings.update(mesh_min=minimum, mesh_max=maximum)
+            self.settings.update(probe_count=(x_count, y_count))
         else:
-            self.settings.update(
-                mesh_radius=self.radius,
-                mesh_origin=origin,
-                round_probe_count=x_count,
-            )
+            if not self.from_bed_mesh:
+                self.settings.update(mesh_radius=self.radius, mesh_origin=origin)
+            self.settings.update(round_probe_count=x_count)
         self.points = []
         self.indices = []
         for y in range(y_count):
@@ -544,6 +560,7 @@ class ProbeCompensation:
         if (
             self.config.get("mesh_min", None) is not None
             or self.config.get("mesh_radius", None) is not None
+            or uses_bed_mesh_bounds(self.config)
         ):
             self._calibration = Calibration(self.config, self)
         manager.maps[self.probe_name] = self

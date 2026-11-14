@@ -759,6 +759,81 @@ def test_command_probe_selection_and_self_contained_saved_config(setup):
     assert printer.saved[other.name]["reference_probe"] == "target"
 
 
+def config_with_bed_mesh(printer, twist_options, bed_mesh_options, name):
+    parser = configparser.RawConfigParser()
+    parser.read_dict({name: twist_options, "bed_mesh": bed_mesh_options})
+    return ConfigWrapper(printer, parser, {}, name)
+
+
+def test_missing_bounds_follow_bed_mesh(setup):
+    printer, _, _ = setup
+    name = "axis_twist_compensation target"
+    bed = {"mesh_min": "15, 25", "mesh_max": "114, 85", "probe_count": "9, 9"}
+    compensation = twist.load_config_prefix(
+        config_with_bed_mesh(printer, {"probe_count": "4, 3"}, bed, name)
+    )
+    compensation.handle_connect()
+    layout = compensation.calibration.layout
+    assert layout.from_bed_mesh
+    # The bounds are the bed mesh's; the point count stays this section's.
+    assert (layout.params["min_x"], layout.params["min_y"]) == (15, 25)
+    assert (layout.params["max_x"], layout.params["max_y"]) == (114, 85)
+    assert (layout.params["x_count"], layout.params["y_count"]) == (4, 3)
+
+    compensation.save(constant_map(compensation, 0.0), "manual", layout)
+    saved = printer.saved[name]
+    assert "mesh_min" not in saved and "mesh_max" not in saved
+    assert saved["probe_count"] == "4, 3"
+    # After a restart the saved map keeps its area, and the next calibration
+    # follows a changed [bed_mesh].
+    moved = {**bed, "mesh_min": "15, 45", "mesh_max": "114, 105"}
+    restarted, _, _ = _make_probe_setup()
+    reloaded = twist.load_config_prefix(
+        config_with_bed_mesh(restarted, saved, moved, name)
+    )
+    reloaded.handle_connect()
+    assert reloaded.mesh.get_mesh_params()["min_y"] == 25
+    assert reloaded.calibration.layout.params["min_y"] == 45
+
+
+def test_own_bounds_win_over_bed_mesh(setup):
+    printer, _, _ = setup
+    name = "axis_twist_compensation target"
+    compensation = twist.load_config_prefix(
+        config_with_bed_mesh(
+            printer,
+            {"mesh_min": "20, 20", "mesh_max": "100, 100"},
+            {"mesh_min": "15, 25", "mesh_max": "115, 85"},
+            name,
+        )
+    )
+    compensation.handle_connect()
+    layout = compensation.calibration.layout
+    assert not layout.from_bed_mesh
+    assert (layout.params["min_x"], layout.params["max_y"]) == (20, 100)
+    compensation.save(constant_map(compensation, 0.0), "manual", layout)
+    assert printer.saved[name]["mesh_min"] == "20.0, 20.0"
+
+
+def test_round_bed_mesh_bounds(setup):
+    printer, _, _ = setup
+    name = "axis_twist_compensation target"
+    compensation = twist.load_config_prefix(
+        config_with_bed_mesh(
+            printer,
+            {"round_probe_count": "5"},
+            {"mesh_radius": "40", "mesh_origin": "75, 85"},
+            name,
+        )
+    )
+    compensation.handle_connect()
+    layout = compensation.calibration.layout
+    assert layout.radius == 40
+    assert (layout.params["min_x"], layout.params["min_y"]) == (35, 45)
+    assert "mesh_radius" not in layout.settings
+    assert layout.settings["round_probe_count"] == 5
+
+
 @pytest.mark.parametrize(
     "macro_kind, source, queued_input, outcome",
     [

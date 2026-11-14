@@ -34,8 +34,13 @@ Omit `reference_probe`, or set it to `manual`, to measure the reference mesh
 manually with the nozzle.
 Named `[axis_twist_compensation <target>]` sections can override the shared
 settings. Each probe has its own map. A reference probe cannot be the same
-probe as its target. Calibration settings are independent of `[bed_mesh]`,
-which is not required for compensation. Circular meshes use `mesh_radius`,
+probe as its target. Without bounds of its own, calibration measures the area of
+`[bed_mesh]`: its `mesh_min` and `mesh_max`, or `mesh_radius` and
+`mesh_origin`. Only the bounds are taken; the number of points still comes
+from `probe_count` or `round_probe_count`. Bounds taken this way are not
+saved with the map, so the next calibration follows `[bed_mesh]` again.
+Otherwise calibration settings are independent of `[bed_mesh]`, which is not
+required for compensation. Circular meshes use `mesh_radius`,
 `mesh_origin`, and `round_probe_count`, as in bed mesh.
 
 Set probe XY offsets correctly before calibrating. Mesh bounds describe physical

@@ -2947,10 +2947,13 @@ See the [Axis Twist Compensation Guide](Axis_Twist_Compensation.md).
 #   Shared calibration settings. A named section may override these settings.
 #reference_probe: manual
 #   Default reference probe, overridable with REFERENCE_PROBE on the command.
-mesh_min: 20, 20
-mesh_max: 180, 180
+#mesh_min:
+#mesh_max:
 #   Physical bed coordinates to measure with both probes.
 #   Both probes must be able to reach the entire calibration area.
+#   When no bounds are set here or in the named section, the bounds of
+#   [bed_mesh] are used (mesh_min and mesh_max, or mesh_radius and
+#   mesh_origin). The point count still comes from probe_count.
 #probe_count: 3, 3
 #   Number of samples on each axis; at least 3 per axis.
 #mesh_radius:
