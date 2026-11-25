@@ -323,6 +323,12 @@ class SerialReader:
             ret = self._start_session(serial_dev)
             if ret:
                 break
+            # A K2 board left in its bootloader never answers until started
+            try:
+                if k2_bootloader_start(serialport, self.reactor, False):
+                    logging.info("%sbootloader started app", self.warn_prefix)
+            except Exception as e:
+                logging.info("%sbootloader port: %s", self.warn_prefix, e)
 
     def check_connect(self, serialport, baud, rts=True):
         serial_dev = serial.Serial(baudrate=baud, timeout=0, exclusive=False)
@@ -538,6 +544,38 @@ class SerialRetryCommand:
             reactor.pause(reactor.monotonic() + retry_delay)
             retries -= 1
             retry_delay *= 2.0
+
+
+def _p2p_send(ser, reactor, cmd, reply, timeout):
+    ser.write(cmd)
+    end = reactor.monotonic() + timeout
+    data = b""
+    while True:
+        data += ser.read(64)
+        if reply in data:
+            return True
+        now = reactor.monotonic()
+        if now >= end:
+            return False
+        reactor.pause(min(end, now + 0.005))
+
+
+# Start the app from the K2 bootloader; None if the bootloader never answered
+def k2_bootloader_start(serialport, reactor, handshake=True):
+    with serial.Serial(serialport, 115200, timeout=0, exclusive=True) as ser:
+        ser.reset_input_buffer()
+        answered = handshake and any(
+            _p2p_send(ser, reactor, b"\x75", b"\x75", 0.050) for _ in range(20)
+        )
+        # A handshake can land with its echo lost, so send START_APP anyway
+        for attempt in range(3 if handshake else 1):
+            if attempt or not answered:
+                # Let the bootloader drop a half-read command (<=1s timeout)
+                reactor.pause(reactor.monotonic() + 1.1)
+            ser.reset_input_buffer()
+            if _p2p_send(ser, reactor, b"\x02\xfd", b"\x75\x8a", 0.200):
+                return True
+        return False if answered else None
 
 
 # Attempt to place an AVR stk500v2 style programmer into normal mode

@@ -825,6 +825,7 @@ class MCURestartHelper:
         # Restart tracking
         self._reset_cmd = self._config_reset_cmd = None
         self._is_mcu_bridge = False
+        self._is_uart = False
         # Register handlers
         printer.register_event_handler(
             "klippy:mcu_identify", self._mcu_identify
@@ -874,6 +875,7 @@ class MCURestartHelper:
         ext_only = self._reset_cmd is None and self._config_reset_cmd is None
         msgparser = self._serial.get_msgparser()
         mbaud = msgparser.get_constant("SERIAL_BAUD", None)
+        self._is_uart = mbaud is not None
         if self._restart_method is None and mbaud is None and not ext_only:
             self._restart_method = "command"
         if msgparser.get_constant("CANBUS_BRIDGE", 0):
@@ -930,7 +932,7 @@ class MCURestartHelper:
             logging.info(
                 "Unable to issue reset command on MCU '%s'", self._name
             )
-            return
+            return False
         if self._reset_cmd is None:
             # Attempt reset via config_reset command
             logging.info("Attempting MCU '%s' config_reset command", self._name)
@@ -943,6 +945,23 @@ class MCURestartHelper:
             self._reset_cmd.send()
         self._reactor.pause(self._reactor.monotonic() + 0.015)
         self._disconnect()
+        return self._reset_cmd is not None
+
+    def _start_k2_app(self):
+        serialport, _ = self._conn_helper.get_serialport()
+        try:
+            started = serialhdl.k2_bootloader_start(serialport, self._reactor)
+        except Exception as e:
+            logging.info("MCU '%s' bootloader port: %s", self._name, e)
+            return
+        if started:
+            logging.info("MCU '%s' bootloader started app", self._name)
+        elif started is None:
+            logging.info("MCU '%s' bootloader did not answer", self._name)
+        else:
+            logging.warning(
+                "MCU '%s' bootloader did not acknowledge START_APP", self._name
+            )
 
     def _restart_rpi_usb(self):
         logging.info("Attempting MCU '%s' reset via rpi usb power", self._name)
@@ -959,7 +978,8 @@ class MCURestartHelper:
         if self._restart_method == "rpi_usb":
             self._restart_rpi_usb()
         elif self._restart_method == "command":
-            self._restart_via_command()
+            if self._restart_via_command() and self._is_uart:
+                self._start_k2_app()
         elif self._restart_method == "cheetah":
             self._restart_cheetah()
         else:
