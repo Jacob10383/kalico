@@ -198,6 +198,8 @@ class Serial_485_Wrapper:
         self._request_thread = None
         self._stop_request_worker = threading.Event()
         self._connect_lock = threading.Lock()
+        # Set when this Klippy instance is done with the port; never reopen
+        self._closed = False
         self._tx_lock = threading.Lock()
         self._request_cond = threading.Condition()
         self._request_queue = deque()
@@ -271,6 +273,8 @@ class Serial_485_Wrapper:
 
     def _connect(self):
         with self._connect_lock:
+            if self._closed:
+                raise RuntimeError("serial485 transport closed")
             if self._connected:
                 return
 
@@ -352,7 +356,11 @@ class Serial_485_Wrapper:
         self.reactor.register_async_callback(_cb)
 
     def _disconnect(self, reason):
+        final = reason in ("klippy:firmware_restart", "klippy:disconnect")
+        stop_worker = final or reason == "klippy:shutdown"
         with self._connect_lock:
+            if final:
+                self._closed = True
             has_request_worker = (
                 self._request_thread is not None and self._request_thread.is_alive())
             if not self._serial and not self._connected and not has_request_worker:
@@ -384,9 +392,10 @@ class Serial_485_Wrapper:
             self._stats["disconnects"] += 1
             _klog("disconnect complete reason=%s", reason)
 
-            if reason in ("klippy:shutdown", "klippy:firmware_restart"):
-                self._stop_request_worker_thread(
-                    RuntimeError("serial485 transport disconnected"))
+        # Outside the lock, so a worker waiting on it can finish
+        if stop_worker:
+            self._stop_request_worker_thread(
+                RuntimeError("serial485 transport disconnected"))
 
     def _ensure_connected(self):
         if not self._connected or self._serial is None:
