@@ -35,6 +35,10 @@ class ClockSync:
         self.reactor.update_timer(self.get_clock_timer, self.reactor.NEVER)
 
     def connect(self, serial):
+        self.connect_sample(serial)
+        self.finish_connect()
+
+    def connect_sample(self, serial):
         self.serial = serial
         self.mcu_freq = serial.msgparser.get_constant_float("CLOCK_FREQ")
         # Load initial clock and frequency
@@ -54,6 +58,9 @@ class ClockSync:
         self.cmd_queue = serial.alloc_command_queue()
         serial.register_response(self._handle_clock, "clock")
         self.reactor.update_timer(self.get_clock_timer, self.reactor.NOW)
+
+    def finish_connect(self):
+        pass
 
     def connect_file(self, serial, pace=False):
         self.serial = serial
@@ -226,8 +233,8 @@ class SecondarySync(ClockSync):
         self.clock_adj = (0.0, 1.0)
         self.last_sync_time = 0.0
 
-    def connect(self, serial):
-        ClockSync.connect(self, serial)
+    # Needs the main mcu's clock sampled
+    def finish_connect(self):
         self.clock_adj = (0.0, self.mcu_freq)
         curtime = self.reactor.monotonic()
         main_print_time = self.main_sync.estimated_print_time(curtime)

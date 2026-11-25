@@ -1022,6 +1022,7 @@ class MCUConnectHelper:
         self._emergency_stop_cmd = None
         self._is_shutdown = self._is_timeout = False
         self._shutdown_msg = ""
+        self.pre_attached = False
         # Register handlers
         printer.register_event_handler(
             "klippy:mcu_identify", self._mcu_identify
@@ -1119,7 +1120,7 @@ class MCUConnectHelper:
             rts = self._restart_helper.lookup_attach_uart_rts()
             return self._serial.check_connect(self._serialport, self._baud, rts)
 
-    def _attach(self):
+    def _attach(self, sample_only=False):
         self._restart_helper.check_restart_on_attach()
         try:
             if self._canbus_iface is not None:
@@ -1133,20 +1134,38 @@ class MCUConnectHelper:
                 self._serial.connect_uart(self._serialport, self._baud, rts)
             else:
                 self._serial.connect_pipe(self._serialport)
-            self._clocksync.connect(self._serial)
+            if sample_only:
+                self._clocksync.connect_sample(self._serial)
+            else:
+                self._clocksync.connect(self._serial)
         except serialhdl.error as e:
             raise error(str(e))
+
+    def pre_attach(self):
+        self._attach(sample_only=True)
+        self.pre_attached = True
+        self._setup_shutdown_handling()
+
+    def drop_pre_attach(self):
+        self.pre_attached = False
+        self._emergency_stop_cmd = None
+        self.disconnect()
 
     def _mcu_identify(self):
         if self._mcu.non_critical_disconnected:
             return
-        if self._mcu.is_fileoutput():
+        if self.pre_attached:
+            self.pre_attached = False
+            self._clocksync.finish_connect()
+        elif self._mcu.is_fileoutput():
             self._attach_file()
         else:
             self._attach()
         if get_danger_options().log_startup_info:
             logging.info(self.log_info())
-        # Setup shutdown handling
+        self._setup_shutdown_handling()
+
+    def _setup_shutdown_handling(self):
         self._emergency_stop_cmd = self._mcu.lookup_command("emergency_stop")
         self._mcu.register_response(self._handle_shutdown, "shutdown")
         self._mcu.register_response(self._handle_shutdown, "is_shutdown")
@@ -1591,6 +1610,7 @@ class MCU:
             )
         self.non_critical_disconnected = False
         self._reconnecting = False
+        self._pre_attach_error = None
         self._non_critical_reconnect_event_name = (
             f"danger:non_critical_mcu_{self.get_name()}:reconnected"
         )
@@ -1669,7 +1689,16 @@ class MCU:
         self.non_critical_disconnected = True
         self._stats_helper.set_status_info("non_critical_disconnected", True)
 
+    # Connect ahead of the identify handlers; see attach_mcus()
+    def pre_attach(self):
+        # A non-critical mcu keeps its in-order presence check and connect
+        if not self.is_fileoutput() and not self.is_non_critical:
+            self._conn_helper.pre_attach()
+
     def _mcu_identify(self):
+        err, self._pre_attach_error = self._pre_attach_error, None
+        if err is not None:
+            raise err
         if self.is_non_critical and not self._conn_helper.check_serial_exists():
             self.non_critical_disconnected = True
             self._stats_helper.set_status_info(
@@ -1811,3 +1840,33 @@ def get_printer_mcu(printer, name):
     if name == "mcu":
         return printer.lookup_object(name)
     return printer.lookup_object("mcu " + name)
+
+
+# Connect and sample the clocks of all mcus at once, ahead of their identify
+# handlers. Each handler then raises its mcu's connect error or finishes the
+# clock sync (a secondary needs the primary's), in the usual order.
+def attach_mcus(printer):
+    mcus = [
+        getattr(cb, "__self__", None)
+        for cb in printer.event_handlers.get("klippy:mcu_identify", [])
+    ]
+    reactor = printer.get_reactor()
+
+    def start(m):
+        def run(eventtime):
+            try:
+                m.pre_attach()
+            except Exception as e:
+                m._pre_attach_error = e
+
+        return reactor.register_callback(run)
+
+    mcus = [m for m in mcus if isinstance(m, MCU)]
+    for c in [start(m) for m in mcus]:
+        c.wait()
+    # Mcus after a failed one are never identified; don't leave them attached
+    failed = False
+    for m in mcus:
+        if failed and m._conn_helper.pre_attached:
+            m._conn_helper.drop_pre_attach()
+        failed = failed or m._pre_attach_error is not None
