@@ -681,7 +681,9 @@ def main():
         res = printer.run()
         if res in ["exit", "error_exit"]:
             break
-        time.sleep(1.0)
+        if res == "firmware_restart":
+            # Give reset mcus time to come back
+            time.sleep(1.0)
         main_reactor.finalize()
         main_reactor = printer = None
         logging.info("Restarting printer")
