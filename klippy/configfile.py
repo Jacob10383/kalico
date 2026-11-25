@@ -29,6 +29,33 @@ PYTHON_SCRIPT_PREFIX = "!"
 _INCLUDERE = re.compile(r"!!include (?P<file>.*)")
 
 
+# Python 3.13's configparser compiles its inline-comment regex for every line;
+# same result with the regex compiled once and skipped for lines without one
+def _speed_up_configparser():
+    line_cls = getattr(configparser, "_Line", None)
+    if sys.version_info[:2] != (3, 13) or line_cls is None:
+        return
+    matchers = {}
+
+    def _strip_inline(self):
+        prefixes = tuple(self.prefixes.inline)
+        if not any(prefix in self for prefix in prefixes):
+            return self.strip()
+        matcher = matchers.get(prefixes)
+        if matcher is None:
+            matcher = matchers[prefixes] = re.compile(
+                "|".join(r"(^|\s)(%s)" % (re.escape(p),) for p in prefixes)
+                or "(?!)"
+            )
+        match = matcher.search(self)
+        return self[: match.start() if match else None].strip()
+
+    line_cls._strip_inline = _strip_inline
+
+
+_speed_up_configparser()
+
+
 def _fix_include_path(source_file: str, match: re.Match) -> pathlib.Path:
     new_path = pathlib.Path(source_file).parent.absolute() / match.group("file")
     if not new_path.is_file():
@@ -592,8 +619,11 @@ class PrinterConfig:
         regular_config = self._build_config_wrapper(regular_data, filename)
         autosave_data = self._strip_duplicates(autosave_data, regular_config)
         self.autosave = self._build_config_wrapper(autosave_data, filename)
-        cfg = self._build_config_wrapper(regular_data + autosave_data, filename)
-        return cfg
+        # Same as parsing the joined data, without reading the includes twice
+        self._parse_config(
+            autosave_data, filename, regular_config.fileconfig, set()
+        )
+        return regular_config
 
     def check_unused_options(self, config, error_on_unused):
         fileconfig = config.fileconfig
