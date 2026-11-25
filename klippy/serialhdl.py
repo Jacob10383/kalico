@@ -319,7 +319,17 @@ class SerialReader:
                 )
                 self.reactor.pause(self.reactor.monotonic() + 5.0)
                 continue
-            stk500v2_leave(serial_dev, self.reactor)
+            try:
+                stk500v2_leave(serial_dev, self.reactor)
+                # Resync the mcu after that junk so it parses the first command
+                serial_dev.write(b"\x7e")
+            except (OSError, IOError, serial.SerialException) as e:
+                logging.warning(
+                    "%sUnable to write serial port: %s", self.warn_prefix, e
+                )
+                serial_dev.close()
+                self.reactor.pause(self.reactor.monotonic() + 5.0)
+                continue
             ret = self._start_session(serial_dev)
             if ret:
                 break
