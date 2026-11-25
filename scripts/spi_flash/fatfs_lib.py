@@ -61,7 +61,8 @@ fatfs_ffi_lib = None
 
 def check_fatfs_build(printfunc=lambda o: o):
     printfunc("Checking FatFS CFFI Build...\n")
-    ffi_main, ffi_lib = chelper.get_ffi()
+    chelper.get_ffi()
+    ffi_main = chelper.build_inline_ffi()
     srcdir = os.path.dirname(os.path.realpath(__file__))
     srcfiles = chelper.get_abs_files(FATFS_DIR, FATFS_SRC)
     srcfiles.extend(chelper.get_abs_files(srcdir, SPI_FLASH_SRC))

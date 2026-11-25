@@ -3,6 +3,9 @@
 # Copyright (C) 2016-2021  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import contextlib
+import hashlib
+import io
 import logging
 import os
 import shlex
@@ -336,6 +339,57 @@ def logging_callback(msg):
     logging.error(FFI_main.string(msg))
 
 
+def build_inline_ffi():
+    ffi = cffi.FFI()
+    for d in defs_all:
+        ffi.cdef(d)
+    return ffi
+
+
+# Parsing defs_all takes most of a second on a slow host, so load them from a
+# cffi out-of-line module cached per declarations and cffi version. The file
+# ends with a checksum of its code, checked on every load.
+def _load_ffi():
+    digest = hashlib.sha256(
+        ("2\n%s\n%s" % (cffi.__version__, "\n".join(defs_all))).encode()
+    ).hexdigest()[:16]
+    modname = "chelper_ffi_%s" % (digest,)
+    path = os.path.join(os.path.expanduser("~/.cache/klippy"), modname + ".py")
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    builder = None
+    try:
+        if not os.path.exists(path):
+            builder = build_inline_ffi()
+            builder.set_source(modname, None)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with contextlib.redirect_stdout(io.StringIO()):
+                builder.emit_python_code(tmp)
+            with open(tmp, "rb+") as f:
+                code = f.read()
+                f.write(
+                    b"\n# sha256 %s\n"
+                    % hashlib.sha256(code).hexdigest().encode()
+                )
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        with open(path, "rb") as f:
+            code, _, check = f.read().rpartition(b"\n# sha256 ")
+        if check.strip() != hashlib.sha256(code).hexdigest().encode():
+            raise ValueError("checksum mismatch in %s" % (path,))
+        namespace = {}
+        exec(compile(code, path, "exec"), namespace)
+        return namespace["ffi"]
+    except Exception:
+        logging.exception("chelper: cached cffi definitions unusable")
+        for fname in (tmp, path):
+            try:
+                os.unlink(fname)
+            except OSError:
+                pass
+        return builder or build_inline_ffi()
+
+
 # Return the Foreign Function Interface api to the caller
 def get_ffi():
     global FFI_main, FFI_lib, pyhelper_logging_callback
@@ -366,13 +420,11 @@ def get_ffi():
                     cmd = "%s %s" % (GCC_CMD, COMPILE_ARGS)
                 logging.info("Building C code module %s", DEST_LIB)
                 do_build_code(cmd % (destlib, " ".join(srcfiles)))
-        FFI_main = cffi.FFI()
-        for d in defs_all:
-            FFI_main.cdef(d)
+        FFI_main = _load_ffi()
         FFI_lib = FFI_main.dlopen(destlib)
         # Setup error logging
         pyhelper_logging_callback = FFI_main.callback(
-            "void func(const char *)", logging_callback
+            "void(char *)", logging_callback
         )
         FFI_lib.set_python_logging_callback(pyhelper_logging_callback)
     return FFI_main, FFI_lib
