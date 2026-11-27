@@ -5,7 +5,9 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 import logging.handlers
+import os
 import queue
+import re
 import threading
 import time
 
@@ -27,16 +29,24 @@ class QueueHandler(logging.Handler):
             self.handleError(record)
 
 
+# Rotated logs are kept until they total this much, oldest deleted first
+LOG_RETENTION_BYTES = 256 * 1024 * 1024
+ROTATED_SUFFIX = re.compile(
+    r"\.\d{4}-\d{2}-\d{2}(_\d{2}-\d{2}-\d{2})?$", re.ASCII
+)
+
+
 # Class to poll a queue in a background thread and log each message
 class QueueListener(logging.handlers.TimedRotatingFileHandler):
     def __init__(self, filename, rotate_log_at_restart):
+        # backupCount=0: old logs are pruned by total size, not by count
         if rotate_log_at_restart:
             logging.handlers.TimedRotatingFileHandler.__init__(
-                self, filename, when="S", interval=60 * 60 * 24, backupCount=5
+                self, filename, when="S", interval=60 * 60 * 24, backupCount=0
             )
         else:
             logging.handlers.TimedRotatingFileHandler.__init__(
-                self, filename, when="midnight", backupCount=5
+                self, filename, when="midnight", backupCount=0
             )
         self.bg_queue = queue.Queue()
         self.bg_thread = threading.Thread(target=self._bg_thread)
@@ -62,6 +72,45 @@ class QueueListener(logging.handlers.TimedRotatingFileHandler):
 
     def clear_rollover_info(self):
         self.rollover_info.clear()
+
+    def prune_rotated_logs(self, keep):
+        # Keep the newest rotated logs that fit in LOG_RETENTION_BYTES. The
+        # log just rotated (keep) always stays: before NTP its mtime can be old.
+        dirname, basename = os.path.split(self.baseFilename)
+        rotated = []
+        try:
+            with os.scandir(dirname) as entries:
+                for entry in entries:
+                    suffix = entry.name[len(basename) :]
+                    if not (
+                        entry.name.startswith(basename)
+                        and ROTATED_SUFFIX.fullmatch(suffix)
+                    ):
+                        continue
+                    try:
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    rotated.append((st.st_mtime_ns, entry.path, st.st_size))
+        except OSError:
+            return
+        total = sum(size for _, path, size in rotated if path == keep)
+        for _, path, size in sorted(rotated, reverse=True):
+            if path == keep:
+                continue
+            total += size
+            if total > LOG_RETENTION_BYTES:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def rotate(self, source, dest):
+        # Only called when a rollover really renames the log
+        logging.handlers.TimedRotatingFileHandler.rotate(self, source, dest)
+        self.prune_rotated_logs(keep=dest)
 
     def doRollover(self):
         before = self.rolloverAt
