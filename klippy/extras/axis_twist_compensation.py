@@ -4,6 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import logging
 import math
 
 from . import bed_mesh
@@ -30,15 +31,18 @@ def uses_bed_mesh_bounds(config):
 class CompensationMesh:
     """Calibration layout and interpolation, independent of bed leveling."""
 
-    def __init__(self, config):
+    def __init__(self, config, window=None):
         # Only the bounds come from [bed_mesh]; the point count stays this
-        # section's own.
+        # section's own. window (min_x, min_y, max_x, max_y) narrows them.
         self.from_bed_mesh = uses_bed_mesh_bounds(config)
         bounds = config.getsection("bed_mesh") if self.from_bed_mesh else config
         self.radius = bounds.getfloat("mesh_radius", None, above=0.0)
         if self.radius is None:
             minimum = bounds.getfloatlist("mesh_min", count=2)
             maximum = bounds.getfloatlist("mesh_max", count=2)
+            if window is not None:
+                minimum = tuple(map(max, minimum, window[:2]))
+                maximum = tuple(map(min, maximum, window[2:]))
             x_count, y_count = bed_mesh.parse_config_pair(
                 config, "probe_count", 3, minval=3
             )
@@ -349,10 +353,25 @@ class Calibration:
     def is_calibrating(self):
         return self.completion is not None and not self.completion.test()
 
+    def layout_for(self, gcmd, reference_probe):
+        """The layout, kept inside the reference's touch boundaries."""
+        touch = getattr(reference_probe, "touch", None)
+        limits = getattr(touch, "boundaries", None)
+        if limits is None or not self.layout.from_bed_mesh:
+            return self.layout
+        # The boundaries are nozzle positions; points are probe positions
+        x, y = reference_probe.get_offsets()[:2]
+        window = (limits.min_x + x, limits.min_y + y)
+        window += (limits.max_x + x, limits.max_y + y)
+        try:
+            return CompensationMesh(self.config, window)
+        except self.printer.config_error as e:
+            raise gcmd.error(str(e))
+
     def start(self, gcmd, reference_probe):
         if self.is_calibrating():
             raise gcmd.error("An axis twist calibration is already in progress")
-        layout = self.layout
+        layout = self.layout_for(gcmd, reference_probe)
         self.printer.lookup_object("manual_probe").verify_no_manual_probe()
         self.gcmd = gcmd
         self.completion = completion = self.printer.get_reactor().completion()
@@ -364,7 +383,9 @@ class Calibration:
                 raise gcmd.error("Axis twist compensation calibration aborted")
             target = self.get_values(gcmd, target, layout)
             reference = self.measure_mesh(gcmd, reference_probe, layout)
-            self.finish(gcmd, target, reference, completion, reference_probe)
+            self.finish(
+                gcmd, target, reference, completion, reference_probe, layout
+            )
         except Exception:
             self.cancel()
             raise
@@ -411,8 +432,9 @@ class Calibration:
             values.append(value)
         return values
 
-    def finish(self, gcmd, target, reference, completion, reference_probe):
-        layout = self.layout
+    def finish(
+        self, gcmd, target, reference, completion, reference_probe, layout
+    ):
         if (
             self.completion is not completion
             or completion.test()
@@ -586,8 +608,11 @@ class ProbeCompensation:
     def handle_connect(self):
         self.probe = self.manager.probe_list.get_probe(self.probe_name)
         if self.probe is None:
-            raise self.printer.config_error(
-                "Unknown compensation probe: %s" % self.probe_name
+            # Kept, unused, so switching back to the probe restores it
+            logging.warning(
+                "%s: probe %s isn't configured; section unused",
+                self.name,
+                self.probe_name,
             )
 
     def save(self, mesh, reference_name, layout):

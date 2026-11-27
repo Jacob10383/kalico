@@ -515,6 +515,24 @@ def test_layout_and_interpolation_match_existing_bed_mesh(setup, options):
         )
 
 
+def test_mesh_for_a_missing_probe_is_kept_unused(setup):
+    printer, target, _reference = setup
+    compensation = load(printer, {"reference_probe": "reference"})
+    mesh = constant_map(compensation, 0.5)
+    compensation.save(mesh, "reference", compensation.calibration.layout)
+    name = "axis_twist_compensation gone"
+    saved = twist.load_config_prefix(
+        legacy_config(printer, printer.saved[compensation.name], name)
+    )
+    saved.handle_connect()
+    assert saved.probe is None and saved.mesh is not None
+    gone = Probe(printer, "gone", (0.0, 0.0, 0.0))
+    probe.ProbeList.get_list(printer).probes["gone"] = gone
+    saved.handle_connect()
+    assert saved.probe is gone
+    assert saved.manager.get_compensation(gone) is saved
+
+
 LEGACY_CALIBRATION = {
     "calibrate_start_x": "20",
     "calibrate_end_x": "100",
@@ -794,6 +812,30 @@ def test_missing_bounds_follow_bed_mesh(setup):
     reloaded.handle_connect()
     assert reloaded.mesh.get_mesh_params()["min_y"] == 25
     assert reloaded.calibration.layout.params["min_y"] == 45
+
+
+def test_touch_boundaries_narrow_bounds_from_bed_mesh(setup):
+    printer, target, reference = setup
+    name = "axis_twist_compensation target"
+    bed = {"mesh_min": "15, 25", "mesh_max": "114, 85"}
+    twist_options = {"probe_count": "3, 3", "reference_probe": "reference"}
+    # Like Cartographer touch: nozzle positions, here Y >= 50
+    reference.touch = SimpleNamespace(
+        boundaries=SimpleNamespace(min_x=0, min_y=50, max_x=300, max_y=300)
+    )
+    compensation = twist.load_config_prefix(
+        config_with_bed_mesh(printer, twist_options, bed, name)
+    )
+    compensation.handle_connect()
+    compensation.manager.cmd_CALIBRATE(printer.command(PROBE="target"))
+    offset_y = reference.offsets[1]
+    assert min(y for _, y in reference.measured) - offset_y == pytest.approx(50)
+    assert target.measured == reference.measured
+    params = compensation.mesh.get_mesh_params()
+    assert (params["min_y"], params["max_y"]) == (pytest.approx(54), 85)
+    assert "mesh_min" not in printer.saved[name]
+    # The configured layout still follows [bed_mesh]
+    assert compensation.calibration.layout.params["min_y"] == 25
 
 
 def test_own_bounds_win_over_bed_mesh(setup):

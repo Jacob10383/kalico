@@ -39,6 +39,8 @@ probe as its target. Without bounds of its own, calibration measures the area of
 `mesh_origin`. Only the bounds are taken; the number of points still comes
 from `probe_count` or `round_probe_count`. Bounds taken this way are not
 saved with the map, so the next calibration follows `[bed_mesh]` again.
+A probe with touch boundaries, such as Cartographer's `cartographer_touch`,
+narrows a rectangular area to the points it can reach.
 Otherwise calibration settings are independent of `[bed_mesh]`, which is not
 required for compensation. Circular meshes use `mesh_radius`,
 `mesh_origin`, and `round_probe_count`, as in bed mesh.
