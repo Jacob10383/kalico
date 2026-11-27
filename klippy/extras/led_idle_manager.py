@@ -41,7 +41,6 @@ class LedIdleManager:
         self.last_user_brightness = self.on_value
         self.enabled = True
         self.manually_off = False
-        self._setting_led = False
 
         self.timer = self.reactor.register_timer(
             self._timer_event, self.reactor.NEVER
@@ -156,8 +155,6 @@ class LedIdleManager:
         self._webhook_script_patched = True
 
     def _handle_user_activity(self, cmd, origline):
-        if self._setting_led:
-            return
         if self.reactor.monotonic() < self.activity_suppressed_until:
             return
         cmd = (cmd or "").strip().upper()
@@ -255,16 +252,17 @@ class LedIdleManager:
         if self.led_is_on is not None and self.led_is_on == on and (actual is None or actual == on):
             return
         value = self.last_user_brightness if on else self.off_value
-        script = "SET_PIN PIN=%s VALUE=%g" % (self.pin, value)
+        if self.output_pin is None:
+            return
         try:
-            self._setting_led = True
-            self.gcode.run_script_from_command(script)
+            # Timer, ready and webhook callers hold no G-code lock, so set
+            # the pin directly instead of running SET_PIN.
+            self.output_pin.gcrq.send_async_request(
+                value / self.output_pin.scale)
             self.led_is_on = on
         except Exception:
-            _klog("failed to set LED via %s", script,
+            _klog("failed to set LED %s to %g", self.pin, value,
                   level=logging.exception)
-        finally:
-            self._setting_led = False
 
     def _timer_event(self, eventtime):
         if self.printer.is_shutdown():

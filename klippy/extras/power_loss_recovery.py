@@ -1686,7 +1686,7 @@ class PowerLossRecovery:
             raise ValueError("recovery clearance exceeds Z reference")
         self.z_align.perform_blocking_rise(
             target_z=clearance, rise_speed=self.recovery_z_speed,
-            reference_frame=snapshot["z_frame"])
+            reference_frame=snapshot["z_frame"], gcmd=gcmd)
 
         self.gcode_move.absolute_coord = True
         self.gcode_move.absolute_extrude = False
