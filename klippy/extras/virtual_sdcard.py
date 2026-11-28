@@ -3,12 +3,20 @@
 # Copyright (C) 2018-2024  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import _thread
 import io
 import logging
 import os
 import sys
+import threading
 
 VALID_GCODE_EXTS = ["gcode", "g", "gco"]
+
+# A worker thread keeps this much of the file ahead of the print position in
+# the page cache, so the reactor's reads don't wait on the flash while other
+# writes keep it busy.
+PREFETCH_AHEAD = 1 << 20
+PREFETCH_CHUNK = 64 << 10
 
 
 DEFAULT_ERROR_GCODE = """
@@ -34,6 +42,7 @@ class VirtualSD:
         self.must_pause_work = self.cmd_from_sd = False
         self.next_file_position = 0
         self.work_timer = None
+        self.prefetch_stop = None
         # Error handling
         gcode_macro = self.printer.load_object(config, "gcode_macro")
         self.on_error_gcode = gcode_macro.load_template(
@@ -138,6 +147,7 @@ class VirtualSD:
     def do_pause(self):
         if self.work_timer is not None:
             self.must_pause_work = True
+            self._stop_prefetch()
             while self.work_timer is not None and not self.cmd_from_sd:
                 self.reactor.pause(self.reactor.monotonic() + 0.001)
 
@@ -273,8 +283,63 @@ class VirtualSD:
     def is_cmd_from_sd(self):
         return self.cmd_from_sd
 
+    # Read-ahead worker
+    def _start_prefetch(self):
+        self._stop_prefetch()
+        stop = None
+        try:
+            stop = threading.Event()
+            # Its own open of the same inode, even if the path was since
+            # replaced or deleted.
+            f = io.open(
+                "/proc/self/fd/%d" % self.current_file.fileno(),
+                "rb",
+                buffering=0,
+            )
+            # Doesn't wait for the thread to come up. If the launch fails,
+            # dropping f closes it; once running, the worker closes it.
+            _thread.start_new_thread(self._prefetch, (f, stop))
+        except Exception:
+            logging.exception("virtual_sdcard prefetch start")
+            if stop is not None:
+                stop.set()
+            return
+        self.prefetch_stop = stop
+
+    def _stop_prefetch(self):
+        if self.prefetch_stop is not None:
+            self.prefetch_stop.set()
+            self.prefetch_stop = None
+
+    def _prefetch(self, f, stop):
+        try:
+            with f:
+                fd = f.fileno()
+                buf = bytearray(PREFETCH_CHUNK)
+                ahead = 0
+                while not stop.is_set():
+                    pos = self.file_position
+                    if ahead < pos or ahead > pos + 2 * PREFETCH_AHEAD:
+                        ahead = pos
+                    if ahead >= pos + PREFETCH_AHEAD:
+                        stop.wait(0.1)
+                        continue
+                    count = os.preadv(fd, [buf], ahead)
+                    if not count:
+                        stop.wait(0.5)
+                        continue
+                    ahead += count
+        except Exception:
+            logging.exception("virtual_sdcard prefetch read")
+
     # Background work timer
     def work_handler(self, eventtime):
+        try:
+            return self._work_handler(eventtime)
+        finally:
+            self._stop_prefetch()
+
+    def _work_handler(self, eventtime):
         logging.info("Starting SD card print (position %d)", self.file_position)
         self.reactor.unregister_timer(self.work_timer)
         try:
@@ -283,6 +348,7 @@ class VirtualSD:
             logging.exception("virtual_sdcard seek")
             self.work_timer = None
             return self.reactor.NEVER
+        self._start_prefetch()
         self.print_stats.note_start()
         gcode_mutex = self.gcode.get_mutex()
         partial_input = ""
