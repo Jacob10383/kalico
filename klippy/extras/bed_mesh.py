@@ -370,6 +370,27 @@ class BedMesh:
                 )
             self.toolhead.move([x, y, z + self.fade_target] + newpos[3:], speed)
         else:
+            splitter = self.splitter
+            last = self.last_position
+            dx = newpos[0] - last[0]
+            dy = newpos[1] - last[1]
+            dz = newpos[2] - last[2]
+            # sum() like build_move(): it rounds differently from a + b + c
+            length = math.sqrt(sum((dx * dx, dy * dy, dz * dz)))
+            if length <= splitter.move_check_distance:
+                # Too short for the splitter to check along it: it would
+                # return the move with the mesh Z at its end, so do just
+                # that (same math as MoveSplitter.split()).  It also looks
+                # up the start; keep that so a bad mesh raises the same way.
+                z_mesh = splitter.z_mesh
+                z_mesh.calc_z(last[0], last[1])
+                z = z_mesh.calc_z(newpos[0], newpos[1])
+                offset = splitter.fade_offset
+                split_move = list(newpos)
+                split_move[2] += factor * (z - offset) + offset
+                self.toolhead.move(split_move, speed)
+                self.last_position[:] = newpos
+                return
             self.splitter.build_move(self.last_position, newpos, factor)
             while not self.splitter.traverse_complete:
                 split_move = self.splitter.split()
@@ -1421,13 +1442,32 @@ class ZMesh:
         return self.mesh_y_min + self.mesh_y_dist * index
 
     def calc_z(self, x, y):
-        if self.mesh_matrix is not None:
-            tbl = self.mesh_matrix
-            tx, xidx = self._get_linear_index(x + self.mesh_offsets[0], 0)
-            ty, yidx = self._get_linear_index(y + self.mesh_offsets[1], 1)
-            z0 = lerp(tx, tbl[yidx][xidx], tbl[yidx][xidx + 1])
-            z1 = lerp(tx, tbl[yidx + 1][xidx], tbl[yidx + 1][xidx + 1])
-            return lerp(ty, z0, z1)
+        tbl = self.mesh_matrix
+        if tbl is not None:
+            # _get_linear_index(), constrain() and lerp() inlined (this runs
+            # for every move); the arithmetic is unchanged
+            x += self.mesh_offsets[0]
+            mesh_min, mesh_dist = self.mesh_x_min, self.mesh_x_dist
+            xidx = math.floor((x - mesh_min) / mesh_dist)
+            xidx = xidx if xidx > 0 else 0
+            last_idx = self.mesh_x_count - 2
+            xidx = xidx if xidx < last_idx else last_idx
+            tx = (x - (mesh_min + mesh_dist * xidx)) / mesh_dist
+            tx = tx if tx > 0.0 else 0.0
+            tx = tx if tx < 1.0 else 1.0
+            y += self.mesh_offsets[1]
+            mesh_min, mesh_dist = self.mesh_y_min, self.mesh_y_dist
+            yidx = math.floor((y - mesh_min) / mesh_dist)
+            yidx = yidx if yidx > 0 else 0
+            last_idx = self.mesh_y_count - 2
+            yidx = yidx if yidx < last_idx else last_idx
+            ty = (y - (mesh_min + mesh_dist * yidx)) / mesh_dist
+            ty = ty if ty > 0.0 else 0.0
+            ty = ty if ty < 1.0 else 1.0
+            row0, row1 = tbl[yidx], tbl[yidx + 1]
+            z0 = (1.0 - tx) * row0[xidx] + tx * row0[xidx + 1]
+            z1 = (1.0 - tx) * row1[xidx] + tx * row1[xidx + 1]
+            return (1.0 - ty) * z0 + ty * z1
         else:
             # No mesh table generated, no z-adjustment
             return 0.0
