@@ -401,6 +401,11 @@ class GCodeCommand:
         )
 
 
+_FAST_MOVE_MATCH = re.compile(
+    r"G[01](?: +[XYZEF][-+0-9.]+)* *", re.ASCII
+).fullmatch
+
+
 # Parse and dispatch G-Code commands
 class GCodeDispatch:
     error = CommandError
@@ -577,7 +582,9 @@ class GCodeDispatch:
     args_r = re.compile("([A-Z_]+|[A-Z*])")
 
     def _process_commands(self, commands, ack_callback, context: GCodeContext):
-        with context.manage():
+        release_on_exit = not context.owns_mutex()
+        fast_move_match = _FAST_MOVE_MATCH
+        try:
             for line in commands:
                 # Ignore comments and leading/trailing spaces
                 line = origline = line.strip()
@@ -585,18 +592,23 @@ class GCodeDispatch:
                 if cpos >= 0:
                     line = line[:cpos]
                 # Break line into parts and determine command
-                parts = self.args_r.split(line.upper())
-                if "".join(parts[:2]) == "N":
-                    # Skip line number at start of command
-                    cmd = "".join(parts[3:5]).strip()
+                if fast_move_match(line) is not None:
+                    words = line.split()
+                    cmd = words[0]
+                    params = {w[0]: w[1:] for w in words}
                 else:
-                    cmd = "".join(parts[:3]).strip()
-                if cmd == "RETURN" and context.is_nested():
-                    return
-                params = {
-                    parts[i]: parts[i + 1].strip()
-                    for i in range(1, len(parts), 2)
-                }
+                    parts = self.args_r.split(line.upper())
+                    if "".join(parts[:2]) == "N":
+                        # Skip line number at start of command
+                        cmd = "".join(parts[3:5]).strip()
+                    else:
+                        cmd = "".join(parts[:3]).strip()
+                    if cmd == "RETURN" and context.is_nested():
+                        return
+                    params = {
+                        parts[i]: parts[i + 1].strip()
+                        for i in range(1, len(parts), 2)
+                    }
                 try:
                     if (
                         cmd not in self.gcode_lockfree
@@ -624,6 +636,9 @@ class GCodeDispatch:
                     self.printer.invoke_shutdown(msg)
                     self._respond_error(msg)
                     raise
+        finally:
+            if release_on_exit and context.owns_mutex():
+                context.release_mutex()
 
     def run_script_from_command(self, script, gcmd=None):
         """Use the command context, or the legacy escape hatch when omitted."""
