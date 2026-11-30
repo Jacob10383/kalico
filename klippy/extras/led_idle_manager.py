@@ -34,6 +34,7 @@ class LedIdleManager:
         ignore_defaults = "M105,STATUS,GET_POSITION,M114,QUERY_ENDSTOPS"
         ignore_cmds = config.get("ignore_commands", ignore_defaults)
         self.ignore_commands = self._parse_ignore_commands(ignore_cmds)
+        self._sorted_ignore_commands = sorted(self.ignore_commands)
 
         self.last_user_activity = self.reactor.monotonic()
         self.activity_suppressed_until = 0.0
@@ -337,12 +338,21 @@ class LedIdleManager:
         self.last_user_activity = prev_activity
 
     def get_status(self, eventtime):
-        idle_for = max(0.0, eventtime - self.last_user_activity)
         printing = self._is_printing()
-        if (not self.enabled) or printing:
+        if printing:
+            idle_for = 0.0
             seconds_to_off = None
         else:
-            seconds_to_off = max(0.0, self.timeout - idle_for)
+            idle_for = float(int(max(0.0, eventtime - self.last_user_activity)))
+            if not self.enabled:
+                seconds_to_off = None
+            else:
+                seconds_to_off = float(int(max(0.0, self.timeout - idle_for)))
+        actual_value = self._get_led_value(eventtime)
+        actual_is_on = (
+            None if actual_value is None
+            else not self._is_led_off_value(actual_value)
+        )
         return {
             "enabled": self.enabled,
             "printing": printing,
@@ -350,11 +360,11 @@ class LedIdleManager:
             "idle_for": idle_for,
             "seconds_to_off": seconds_to_off,
             "led_is_on": self.led_is_on,
-            "actual_led_value": self._get_led_value(eventtime),
-            "actual_led_is_on": self._get_led_is_on(eventtime),
+            "actual_led_value": actual_value,
+            "actual_led_is_on": actual_is_on,
             "last_user_brightness": self.last_user_brightness,
             "manually_off": self.manually_off,
-            "ignore_commands": sorted(self.ignore_commands),
+            "ignore_commands": self._sorted_ignore_commands,
         }
 
 

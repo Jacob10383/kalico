@@ -375,9 +375,12 @@ class ZAlign:
         if self._toolhead is None:
             return False
         try:
+            kin = self._toolhead.get_kinematics()
+            limits = getattr(kin, 'limits', None)
+            if limits is not None and len(limits) > 2:
+                return limits[2][0] <= limits[2][1]
             eventtime = self.reactor.monotonic()
-            homed_axes = self._toolhead.get_kinematics().get_status(
-                eventtime).get('homed_axes', '')
+            homed_axes = kin.get_status(eventtime).get('homed_axes', '')
         except Exception:
             _klog(
                 'failed reading toolhead Z homed state',
@@ -884,9 +887,10 @@ class ZAlign:
         return True
 
     def get_status(self, _eventtime):
+        z_known = self._is_toolhead_z_homed()
         bottom_z = None
         z_limit = None
-        if self._toolhead is not None and self._is_toolhead_z_homed():
+        if z_known:
             bottom_z = self.measured_bottom_z()
             z_limit = self._toolhead.get_kinematics().limits[2][1]
         return {
@@ -897,7 +901,7 @@ class ZAlign:
             'state': self._state,
             'target_z': self._target_z,
             'prepared_zmax': self._prepared_zmax,
-            'z_known': self._is_toolhead_z_homed(),
+            'z_known': z_known,
             'logical_z_applied': self._logical_z_applied,
             'last_retry_delta_steps': self._last_retry_delta_steps,
             'last_retry_delta_mm': self._last_retry_delta_mm,
