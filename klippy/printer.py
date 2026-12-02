@@ -384,6 +384,11 @@ class Printer:
                     if self.state_message is not message_ready:
                         return
                     cb()
+            if (
+                self.state_message is message_ready
+                and not self.in_shutdown_state
+            ):
+                self.reactor.set_slow_log_enabled(True)
         except Exception as e:
             logging.exception("Unhandled exception during ready callback")
             self.invoke_shutdown(
@@ -439,6 +444,11 @@ class Printer:
         logging.error("Transition to shutdown state: %s", msg)
         self.in_shutdown_state = True
         self._set_state(msg)
+        self.reactor.set_slow_log_enabled(False)
+        try:
+            self.reactor.log_slow_callbacks()
+        except Exception:
+            logging.exception("Exception logging slow reactor callbacks")
         with self.reactor.assert_no_pause():
             for cb in self.event_handlers.get("klippy:shutdown", []):
                 try:

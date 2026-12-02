@@ -3,6 +3,7 @@
 # Copyright (C) 2016-2025  Kevin O'Connor <kevin@koconnor.net>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import collections
 import gc
 import logging
 import math
@@ -17,6 +18,56 @@ from . import chelper, util
 
 _NOW = 0.0
 _NEVER = 9999999999999999.0
+_SLOW_CB_THRESHOLD = 0.020
+_LOG_CB_THRESHOLD = 0.100
+_LOG_CB_COOLDOWN = 1.0
+_MAX_TRACKED_CBS = 256
+
+
+def _callback_name(cb):
+    if isinstance(cb, str):
+        return str.__str__(cb)
+    try:
+        self_obj = getattr(cb, "__self__", None)
+        if type(self_obj) is ReactorCallback:
+            cb = self_obj.callback
+        name = getattr(cb, "__qualname__", None) or getattr(
+            cb, "__name__", None
+        )
+        if isinstance(name, str) and name:
+            return str.__str__(name)
+    except Exception:
+        pass
+    return type(cb).__name__
+
+
+class _CallbackStats:
+    __slots__ = (
+        "cb_cmd",
+        "cb_cmd_dur",
+        "max_dur",
+        "max_name",
+        "max_label",
+        "buckets",
+        "overflow",
+        "slow_cbs",
+        "slow_log_enabled",
+        "mute_live",
+        "slow_log_next",
+    )
+
+    def __init__(self):
+        self.cb_cmd = ""
+        self.cb_cmd_dur = 0.0
+        self.max_dur = 0.0
+        self.max_name = "-"
+        self.max_label = ""
+        self.buckets = {}
+        self.overflow = [0.0, "<other>"]
+        self.slow_cbs = collections.deque(maxlen=30)
+        self.slow_log_enabled = False
+        self.mute_live = False
+        self.slow_log_next = 0.0
 
 
 class ReactorError(Exception):
@@ -28,6 +79,7 @@ class ReactorTimer:
         self.callback = callback
         self.waketime = waketime
         self.timer_is_running = False
+        self._cb = [0.0, _callback_name(callback)]
 
 
 class ReactorCompletion:
@@ -61,8 +113,8 @@ class ReactorCompletion:
 class ReactorCallback:
     def __init__(self, reactor, callback, waketime):
         self.reactor = reactor
-        self.timer = reactor.register_timer(self.invoke, waketime)
         self.callback = callback
+        self.timer = reactor.register_timer(self.invoke, waketime)
         self.completion = ReactorCompletion(reactor)
 
     def invoke(self, eventtime):
@@ -77,12 +129,19 @@ class ReactorFileHandler:
         self.fd = fd
         self.read_callback = read_callback
         self.write_callback = write_callback
+        self._read_cb = [0.0, _callback_name(read_callback)]
+        self._write_cb = (
+            [0.0, _callback_name(write_callback)]
+            if write_callback is not None
+            else [0.0, ""]
+        )
 
 
 class ReactorGreenlet(greenlet.greenlet):
     def __init__(self, run):
         greenlet.greenlet.__init__(self, run=run)
         self.timer = None
+        self._gcode_stack = []
 
 
 class ReactorMutex:
@@ -160,6 +219,133 @@ class SelectReactor:
         self._greenlets = []
         self._all_greenlets = []
         self._prevent_pause_count = 0
+        # Callback timing and slow-span diagnostics (keep hot attrs compact
+        # so SelectReactor stays within CPython's inline-values fast path)
+        self._cb_mono = time.monotonic
+        self._cb = None
+        self._cb_start = 0.0
+        self._cb_thresh = 0.0
+        self._pause_seq = 0
+        self._cb_stats = _CallbackStats()
+        self.label_fn = None
+
+    def _get_cb(self, name):
+        st = self._cb_stats
+        cb = st.buckets.get(name)
+        if cb is None:
+            if len(st.buckets) < _MAX_TRACKED_CBS:
+                cb = [0.0, name]
+                st.buckets[name] = cb
+            else:
+                cb = st.overflow
+        return cb
+
+    def set_slow_log_enabled(self, enabled):
+        st = self._cb_stats
+        st.slow_log_enabled = bool(enabled)
+        if enabled and self._cb is not None:
+            st.mute_live = True
+            self._cb_thresh = -1.0
+
+    def note_gcode_span(self, dur, label):
+        st = self._cb_stats
+        if self._cb is not None and dur > st.cb_cmd_dur + 0.005:
+            st.cb_cmd_dur = dur
+            st.cb_cmd = label
+            self._cb_thresh = -1.0
+
+    def _cb_label(self, prefer_active=False):
+        label, active_dur = "", 0.0
+        fn = self.label_fn
+        if fn is not None:
+            try:
+                label, active_dur = fn(self._cb_start, self._pause_seq)
+            except Exception:
+                label, active_dur = "", 0.0
+        if prefer_active and label:
+            return label
+        st = self._cb_stats
+        if st.cb_cmd and st.cb_cmd_dur > active_dur:
+            return st.cb_cmd
+        return label
+
+    def _record_slow(self, name, dur):
+        st = self._cb_stats
+        mute = st.mute_live
+        if mute:
+            st.mute_live = False
+        if dur > st.max_dur or dur >= _SLOW_CB_THRESHOLD:
+            label = self._cb_label() if dur >= 0.005 else ""
+            if dur > st.max_dur:
+                st.max_dur = dur
+                st.max_name = name
+                st.max_label = label
+            if dur >= _SLOW_CB_THRESHOLD:
+                desc = "%s [%s]" % (name, label) if label else name
+                st.slow_cbs.append((self.monotonic(), dur, desc))
+                if (
+                    dur >= _LOG_CB_THRESHOLD
+                    and st.slow_log_enabled
+                    and not mute
+                ):
+                    mono_now = self._cb_mono()
+                    if mono_now >= st.slow_log_next:
+                        st.slow_log_next = mono_now + _LOG_CB_COOLDOWN
+                        logging.info(
+                            "Slow reactor callback: %.0fms %s",
+                            dur * 1000.0,
+                            desc,
+                        )
+        st.cb_cmd = ""
+        st.cb_cmd_dur = 0.0
+        self._cb_thresh = (
+            st.max_dur
+            if st.max_dur < _SLOW_CB_THRESHOLD
+            else _SLOW_CB_THRESHOLD
+        )
+
+    def _record_cb(self, name, dur):
+        if dur < 0.0:
+            dur = 0.0
+        cb = self._get_cb(name)
+        cb[0] += dur
+        if dur >= self._cb_thresh:
+            self._record_slow(name, dur)
+
+    def pop_callback_stats(self, top_n=3):
+        st = self._cb_stats
+        max_dur, max_name, max_label = st.max_dur, st.max_name, st.max_label
+        st.max_dur = 0.0
+        st.max_name = "-"
+        st.max_label = ""
+        self._cb_thresh = -1.0 if (st.cb_cmd or st.mute_live) else 0.0
+        cb_sum = st.overflow[0]
+        st.overflow[0] = 0.0
+        active = []
+        for name, cb in st.buckets.items():
+            v = cb[0]
+            if v > 0.0:
+                cb[0] = 0.0
+                cb_sum += v
+                active.append((name, v))
+        active.sort(key=lambda kv: kv[1], reverse=True)
+        return max_dur, max_name, max_label, cb_sum, active[:top_n]
+
+    def log_slow_callbacks(self):
+        st = self._cb_stats
+        lines = [
+            "  %.3f %6.1fms %s" % (t, d * 1000.0, s) for t, d, s in st.slow_cbs
+        ]
+        if self._cb is not None:
+            in_dur = max(0.0, self._cb_mono() - self._cb_start)
+            label = self._cb_label(prefer_active=True)
+            name = self._cb[1]
+            desc = "%s [%s]" % (name, label) if label else name
+            lines.append("  in-flight %6.1fms %s" % (in_dur * 1000.0, desc))
+        logging.info(
+            "Recent slow reactor callbacks (>=20ms):\n%s",
+            "\n".join(lines) or "  none",
+        )
 
     def get_gc_stats(self):
         return tuple(self._last_gc_times)
@@ -173,6 +359,7 @@ class SelectReactor:
 
     def register_timer(self, callback, waketime=NEVER):
         timer_handler = ReactorTimer(callback, waketime)
+        timer_handler._cb = self._get_cb(timer_handler._cb[1])
         timers = list(self._timers)
         timers.append(timer_handler)
         self._timers = timers
@@ -186,6 +373,7 @@ class SelectReactor:
         self._timers = timers
 
     def _check_timers(self, eventtime, busy):
+        mono = self._cb_mono
         if eventtime < self._next_timer:
             if busy:
                 return 0.0
@@ -199,17 +387,39 @@ class SelectReactor:
                         if gi[2] >= 10:
                             gc_level = 2
                     self._last_gc_times[gc_level] = eventtime
+                    t0 = mono()
                     gc.collect(gc_level)
+                    self._record_cb("gc.collect(%d)" % (gc_level,), mono() - t0)
                     return 0.0
             return min(1.0, max(0.001, self._next_timer - eventtime))
         self._next_timer = self.NEVER
         g_dispatch = self._g_dispatch
+        now = None
         for t in self._timers:
             waketime = t.waketime
             if eventtime >= waketime:
                 t.waketime = self.NEVER
                 t.timer_is_running = True
-                t.waketime = waketime = t.callback(eventtime)
+                cb = t._cb
+                if cb is not None:
+                    self._cb = cb
+                    self._cb_start = mono() if now is None else now
+                    try:
+                        t.waketime = waketime = t.callback(eventtime)
+                    finally:
+                        if self._cb is not None:
+                            now = mono()
+                            dur = now - self._cb_start
+                            self._cb = None
+                            cb[0] += dur
+                            if dur >= self._cb_thresh:
+                                self._record_slow(cb[1], dur)
+                                now = None
+                        else:
+                            now = None
+                else:
+                    t.waketime = waketime = t.callback(eventtime)
+                    now = None
                 t.timer_is_running = False
                 if g_dispatch is not self._g_dispatch:
                     self._next_timer = min(self._next_timer, waketime)
@@ -275,6 +485,21 @@ class SelectReactor:
             return self._sys_pause(waketime)
         if self._prevent_pause_count:
             self.verify_can_pause()
+        cb = self._cb
+        if cb is not None:
+            dur = self._cb_mono() - self._cb_start
+            self._cb = None
+            cb[0] += dur
+            if dur >= self._cb_thresh:
+                self._record_slow(cb[1], dur)
+        self._pause_seq += 1
+        eventtime = self._pause(waketime)
+        if cb is not None:
+            self._cb = cb
+            self._cb_start = self._cb_mono()
+        return eventtime
+
+    def _pause(self, waketime):
         # Determine if this greenlet is the main dispatch greenlet
         g = greenlet.getcurrent()
         if g is not self._g_dispatch:
@@ -283,6 +508,7 @@ class SelectReactor:
             return self._g_dispatch.switch(waketime)
         # Pausing the dispatch greenlet - setup timer to resume this greenlet
         g.timer = self.register_timer(g.switch, waketime)
+        g.timer._cb = None
         self._next_timer = self.NOW
         if self._greenlets:
             # Switch to _end_greenlet to activate cached dispatch greenlet
@@ -320,8 +546,15 @@ class SelectReactor:
         return ReactorMutex(self, is_locked)
 
     # File descriptors
+    def _new_fd_handler(self, fd, read_callback, write_callback):
+        hdl = ReactorFileHandler(fd, read_callback, write_callback)
+        hdl._read_cb = self._get_cb(hdl._read_cb[1])
+        if write_callback is not None:
+            hdl._write_cb = self._get_cb(hdl._write_cb[1])
+        return hdl
+
     def register_fd(self, fd, read_callback, write_callback=None):
-        file_handler = ReactorFileHandler(fd, read_callback, write_callback)
+        file_handler = self._new_fd_handler(fd, read_callback, write_callback)
         self._fds[fd] = file_handler
         self.set_fd_wake(file_handler, True, False)
         return file_handler
@@ -345,15 +578,47 @@ class SelectReactor:
 
     def _check_fds(self, eventtime, hdls):
         g_dispatch = self._g_dispatch
+        mono = self._cb_mono
+        now = None
         for fd, event in hdls:
             hdl = self._fds.get(fd, self._dummy_fd_hdl)
             if event & self._READ:
-                hdl.read_callback(eventtime)
+                cb = hdl._read_cb
+                self._cb = cb
+                self._cb_start = mono() if now is None else now
+                try:
+                    hdl.read_callback(eventtime)
+                finally:
+                    if self._cb is not None:
+                        now = mono()
+                        dur = now - self._cb_start
+                        self._cb = None
+                        cb[0] += dur
+                        if dur >= self._cb_thresh:
+                            self._record_slow(cb[1], dur)
+                            now = None
+                    else:
+                        now = None
                 if g_dispatch is not self._g_dispatch:
                     self._end_greenlet(g_dispatch)
                     return self.monotonic()
             if event & self._WRITE:
-                hdl.write_callback(eventtime)
+                cb = hdl._write_cb
+                self._cb = cb
+                self._cb_start = mono() if now is None else now
+                try:
+                    hdl.write_callback(eventtime)
+                finally:
+                    if self._cb is not None:
+                        now = mono()
+                        dur = now - self._cb_start
+                        self._cb = None
+                        cb[0] += dur
+                        if dur >= self._cb_thresh:
+                            self._record_slow(cb[1], dur)
+                            now = None
+                    else:
+                        now = None
                 if g_dispatch is not self._g_dispatch:
                     self._end_greenlet(g_dispatch)
                     return self.monotonic()
@@ -396,6 +661,16 @@ class SelectReactor:
 
     def finalize(self):
         self._g_dispatch = None
+        self._cb = None
+        st = self._cb_stats
+        st.cb_cmd = ""
+        st.cb_cmd_dur = 0.0
+        st.mute_live = False
+        self._cb_thresh = (
+            st.max_dur
+            if st.max_dur < _SLOW_CB_THRESHOLD
+            else _SLOW_CB_THRESHOLD
+        )
         self._greenlets = []
         for g in self._all_greenlets:
             try:
@@ -418,7 +693,7 @@ class PollReactor(SelectReactor):
 
     # File descriptors
     def register_fd(self, fd, read_callback, write_callback=None):
-        file_handler = ReactorFileHandler(fd, read_callback, write_callback)
+        file_handler = self._new_fd_handler(fd, read_callback, write_callback)
         self._fds[fd] = file_handler
         self._poll.register(file_handler.fd, select.POLLIN | select.POLLHUP)
         return file_handler
@@ -458,7 +733,7 @@ class EPollReactor(SelectReactor):
 
     # File descriptors
     def register_fd(self, fd, read_callback, write_callback=None):
-        file_handler = ReactorFileHandler(fd, read_callback, write_callback)
+        file_handler = self._new_fd_handler(fd, read_callback, write_callback)
         self._fds[fd] = file_handler
         self._epoll.register(fd, select.EPOLLIN | select.EPOLLHUP)
         return file_handler

@@ -12,7 +12,10 @@ import os
 import re
 import shlex
 import time
+import weakref
 from typing import TYPE_CHECKING, ContextManager, Iterator, Protocol
+
+import greenlet
 
 from . import mathutil
 from .reactor import ReactorCompletion
@@ -404,6 +407,7 @@ class GCodeCommand:
 _FAST_MOVE_MATCH = re.compile(
     r"G[01](?: +[XYZEF][-+0-9.]+)* *", re.ASCII
 ).fullmatch
+_HOT_GCODE_CMDS = frozenset(("", "G0", "G1", "G2", "G3"))
 
 
 # Parse and dispatch G-Code commands
@@ -421,7 +425,10 @@ class GCodeDispatch:
         )
         # Command handling
         self.is_printer_ready = False
-        self.mutex = printer.get_reactor().mutex()
+        self._reactor = printer.get_reactor()
+        self.mutex = self._reactor.mutex()
+        self._fallback_stacks = weakref.WeakKeyDictionary()
+        self._reactor.label_fn = self._command_label
         self.output_callbacks = []
         self.base_gcode_handlers = self.gcode_handlers = {}
         self.ready_gcode_handlers = {}
@@ -581,6 +588,42 @@ class GCodeDispatch:
     # Parse input into commands
     args_r = re.compile("([A-Z_]+|[A-Z*])")
 
+    def _push_cmd(self, origline):
+        g = greenlet.getcurrent()
+        stack = getattr(g, "_gcode_stack", None)
+        if stack is None:
+            stack = self._fallback_stacks.setdefault(g, [])
+        stack.append(
+            (origline, self._reactor._cb_mono(), self._reactor._pause_seq)
+        )
+        return stack
+
+    def _pop_cmd(self, stack):
+        _, t0, pseq = stack[-1]
+        since = (
+            t0 if pseq == self._reactor._pause_seq else self._reactor._cb_start
+        )
+        dur = self._reactor._cb_mono() - since
+        if dur >= 0.005:
+            self._reactor.note_gcode_span(
+                dur, " > ".join(c[0][:60] for c in stack[-3:])
+            )
+        stack.pop()
+
+    def _command_label(self, cb_start=0.0, pause_seq=-1):
+        g = greenlet.getcurrent()
+        stack = getattr(g, "_gcode_stack", None)
+        if stack is None:
+            stack = self._fallback_stacks.get(g)
+        if not stack:
+            return "", 0.0
+        _, t0, pseq = stack[-1]
+        since = t0 if pseq == pause_seq else cb_start
+        return (
+            " > ".join(c[0][:60] for c in stack[-3:]),
+            self._reactor._cb_mono() - since,
+        )
+
     def _process_commands(self, commands, ack_callback, context: GCodeContext):
         release_on_exit = not context.owns_mutex()
         fast_move_match = _FAST_MOVE_MATCH
@@ -609,6 +652,7 @@ class GCodeDispatch:
                         parts[i]: parts[i + 1].strip()
                         for i in range(1, len(parts), 2)
                     }
+                pushed = None
                 try:
                     if (
                         cmd not in self.gcode_lockfree
@@ -623,6 +667,8 @@ class GCodeDispatch:
                             self, cmd, origline, params, ack_callback, scope
                         )
                         handler = self.gcode_handlers.get(cmd, self.cmd_default)
+                        if cmd not in _HOT_GCODE_CMDS:
+                            pushed = self._push_cmd(origline)
                         handler(gcmd)
                     finally:
                         scope.invalidate()
@@ -636,6 +682,9 @@ class GCodeDispatch:
                     self.printer.invoke_shutdown(msg)
                     self._respond_error(msg)
                     raise
+                finally:
+                    if pushed is not None:
+                        self._pop_cmd(pushed)
         finally:
             if release_on_exit and context.owns_mutex():
                 context.release_mutex()
