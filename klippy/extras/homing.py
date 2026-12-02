@@ -1168,11 +1168,12 @@ class PrinterHoming:
             if self._session_aborted:
                 raise self.printer.command_error(
                     self.motor_fault_abort_reason or "Homing session aborted")
-        elif z_was_homed:
-            self._lower_known_z_to_approach_height_before_home(
-                kin, homing_state.gcmd)
         if not self._is_probe_model_ready():
             raise HomingZProbeNotCalibrated("Scan model not loaded")
+        if z_align is None and z_was_homed:
+            # Approach homes on the Z endstop, so check the scan model first.
+            self._lower_known_z_to_approach_height_before_home(
+                kin, homing_state.gcmd)
         self._check_scanner_connected()
 
         homing_state.set_axes([2])
