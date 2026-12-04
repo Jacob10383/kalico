@@ -2080,6 +2080,52 @@ information.
 #   the captured position (in mm/s). Default is 50.0 mm/s.
 ```
 
+### [pa_tester]
+
+Calibrate Pressure Advance using a load cell force sensor. See the
+[command reference](G-Codes.md#pa_tester) for more information.
+
+```
+[pa_tester]
+#purge_length:
+#   The purge distance in mm at the start of the test.
+#high_flow:
+#   The test high flow rate in mm^3/s. This parameter must be provided.
+#slow_flow: 2.
+#   The slow flow rate in mm^3/s during calibration moves.
+#   Default is 2 mm^3/s.
+#base_flow: 0.9
+#   The flow rate in mm^3/s that each FLOWS or MAX_FLOW flow is stepped
+#   into from and back out to. It should be close to the flow at the
+#   corners of walls: the square corner velocity times the line width
+#   and layer height. The default of 0.9 mm^3/s is 10 mm/s on 0.45 x
+#   0.2 mm lines.
+#method: step_response
+#   The calibration method. Valid options are "step_response" (fit
+#   an exponential decay model to force data) or "search_overshoot"
+#   (iteratively search for the PA where overshoot first begins).
+#   Default method is step_response.
+#segment_time: 0.5
+#   The duration (in seconds) of each slow/high flow segment.
+#   Default is 0.5 s.
+#test_repetitions: 10
+#   The number of slow/high flow segment pairs to repeat.
+#   Default is 10.
+#filter_window: 0.01
+#   The force smoothing filter window length (in seconds).
+#   Default is 0.01 s.
+#extrude_force_sign: 0
+#   The polarity of the force sensor signal. Set to 1 if the sensor
+#   reports increasing values during extrusion, -1 if decreasing, or
+#   0 to auto-detect at runtime. Default is 0 (auto-detect).
+#force_sensor:
+#   The name of the load cell force sensor to use. If not specified,
+#   Klipper will auto-detect a single configured load cell.
+#extruder:
+#   The name of the extruder to test. If not specified, the active
+#   extruder is used.
+```
+
 ### [firmware_retraction]
 
 Firmware filament retraction. This enables G10 (retract) and G11
@@ -6317,9 +6363,9 @@ sensor_type:
 #   The force that the probe will trigger at. 75g is the default.
 #drift_filter_cutoff_frequency: 0.8
 #   Enable optional continuous taring while homing & probing to reject drift.
-#   The value is a frequency, in Hz, below which drift will be ignored. This
-#   option requires the SciPy library. Can be automatically calibrated using 
-#   `LOAD_CELL_PROBE_CALIBRATE CALIBRATION=DRIFT_FILTER`. 
+#   The value is a frequency, in Hz, below which drift will be ignored. Can be
+#   automatically calibrated using
+#   `LOAD_CELL_PROBE_CALIBRATE CALIBRATION=DRIFT_FILTER`.
 #   See [Drift Filter Calibration](Load_Cell.md#drift-filter-calibration).
 #   Default: None
 #drift_filter_delay: 2
@@ -6328,16 +6374,14 @@ sensor_type:
 #   is 2.
 #buzz_filter_cutoff_frequency: 100.0
 #   The value is a frequency, in Hz, above which high frequency noise in the
-#   load cell will be filtered out. This option requires the SciPy
-#   library. Default: None
+#   load cell will be filtered out. Default: None
 #buzz_filter_delay: 2
 #   The delay, or 'order', of the buzz filter. This controls the number of
 #   samples required to make a trigger detection. Can be 1 or 2, the default
 #   is 2.
 #notch_filter_frequencies: 50, 60
 #   1 or 2 frequencies, in Hz, to filter out of the load cell data. This is
-#   intended to reject power line noise. This option requires the SciPy
-#   library.  Default: None
+#   intended to reject power line noise. Default: None
 #notch_filter_quality: 2.0
 #   Controls how narrow the range of frequencies are that the notch filter
 #   removes. Larger numbers produce a narrower filter. Minimum value is 0.5 and

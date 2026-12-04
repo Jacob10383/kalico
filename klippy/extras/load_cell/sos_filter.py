@@ -5,13 +5,14 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Optional, Union
 
 from klippy.mcu import MCU
 
-MAX_INT32 = 2**31
-MIN_INT32 = -(2**31) - 1
+MAX_INT32 = 2**31 - 1
+MIN_INT32 = -(2**31)
 
 
 def assert_is_int32(value: int, error: str) -> int:
@@ -24,8 +25,88 @@ def assert_is_int32(value: int, error: str) -> int:
 # checks for overflow
 def to_fixed_32(value: int, int_bits: int) -> int:
     fractional_bits = 32 - (1 + int_bits)
-    fixed_val = int(value * (2**fractional_bits))
+    fixed_val = int(round(value * (2**fractional_bits)))
     return assert_is_int32(fixed_val, "Fixed point Q%i overflow" % (int_bits,))
+
+
+def butter_sos(
+    order: int, frequency: float, btype: str, fs: float
+) -> list[float]:
+    if fs <= 0.0:
+        raise ValueError("Sample frequency must be positive")
+    if frequency <= 0.0 or frequency >= 0.5 * fs:
+        raise ValueError(
+            "Filter cutoff frequency (%g Hz) must be between 0 and %g Hz"
+            % (frequency, 0.5 * fs)
+        )
+    if btype not in ("lowpass", "highpass"):
+        raise ValueError("Unsupported Butterworth filter type: %r" % (btype,))
+    k = math.tan(math.pi * frequency / fs)
+    if order == 1:
+        norm = 1.0 / (1.0 + k)
+        if btype == "lowpass":
+            b0 = k * norm
+            b1 = b0
+        else:
+            b0 = norm
+            b1 = -b0
+        a1 = (k - 1.0) * norm
+        return [b0, b1, 0.0, 1.0, a1, 0.0]
+    if order == 2:
+        k2 = k * k
+        sq2k = math.sqrt(2.0) * k
+        norm = 1.0 / (1.0 + sq2k + k2)
+        if btype == "lowpass":
+            b0 = k2 * norm
+            b1 = 2.0 * b0
+        else:
+            b0 = norm
+            b1 = -2.0 * b0
+        a1 = 2.0 * (k2 - 1.0) * norm
+        a2 = (1.0 - sq2k + k2) * norm
+        return [b0, b1, b0, 1.0, a1, a2]
+    raise ValueError("Unsupported Butterworth filter order: %i" % (order,))
+
+
+def notch_sos(frequency: float, quality: float, fs: float) -> list[float]:
+    if fs <= 0.0:
+        raise ValueError("Sample frequency must be positive")
+    if frequency <= 0.0 or frequency >= 0.5 * fs:
+        raise ValueError(
+            "Notch frequency (%g Hz) must be between 0 and %g Hz"
+            % (frequency, 0.5 * fs)
+        )
+    if quality <= 0.0:
+        raise ValueError("Notch quality factor must be positive")
+    w0 = 2.0 * math.pi * frequency / fs
+    beta = math.tan(0.5 * w0 / quality)
+    gain = 1.0 / (1.0 + beta)
+    c = -2.0 * gain * math.cos(w0)
+    return [gain, c, gain, 1.0, c, 2.0 * gain - 1.0]
+
+
+def sosfilt_zi(sections) -> list[list[float]]:
+    zi_all: list[list[float]] = []
+    scale = 1.0
+    for b0, b1, b2, _a0, a1, a2 in sections:
+        b_sum = b0 + b1 + b2
+        # For DC-blocking sections (b0 + b1 + b2 == 0), solving (I - A) zi
+        # directly cancels (1 + a1 + a2), avoiding catastrophic cancellation
+        # at very low cutoff/fs ratios.
+        if abs(b_sum) <= 1e-15 * (abs(b0) + abs(b1) + abs(b2)):
+            z0 = -b0
+            z1 = b2
+            zi_all.append([z0 * scale, z1 * scale])
+            scale = 0.0
+        else:
+            r0 = b1 - a1 * b0
+            r1 = b2 - a2 * b0
+            denom = 1.0 + a1 + a2
+            z0 = (r0 + r1) / denom
+            z1 = r1 - a2 * z0
+            zi_all.append([z0 * scale, z1 * scale])
+            scale *= b_sum / denom
+    return zi_all
 
 
 # Digital filter designer and container
@@ -44,42 +125,31 @@ class DigitalFilter:
         self.filter_sections: list = []
         self.initial_state: list = []
         self.sample_frequency: float = float(sps)
-        # an empty filter can be created without SciPi/numpy
         if not (highpass or lowpass or notches):
             return
         try:
-            import scipy.signal as signal
-        except:
-            raise cfg_error("DigitalFilter requires the SciPy module")
-        if highpass:
-            self.filter_sections.append(
-                self._butter(highpass, "highpass", highpass_order)
-            )
-        if lowpass:
-            self.filter_sections.append(
-                self._butter(lowpass, "lowpass", lowpass_order)
-            )
-        for notch_freq in notches:
-            self.filter_sections.append(self._notch(notch_freq, notch_quality))
-        if len(self.filter_sections) > 0:
-            self.initial_state = signal.sosfilt_zi(self.filter_sections)
+            if highpass:
+                self.filter_sections.append(
+                    self._butter(highpass, "highpass", highpass_order)
+                )
+            if lowpass:
+                self.filter_sections.append(
+                    self._butter(lowpass, "lowpass", lowpass_order)
+                )
+            for notch_freq in notches or []:
+                self.filter_sections.append(
+                    self._notch(notch_freq, notch_quality)
+                )
+            if len(self.filter_sections) > 0:
+                self.initial_state = sosfilt_zi(self.filter_sections)
+        except ValueError as e:
+            raise cfg_error(str(e))
 
     def _butter(self, frequency: float, btype, order: int):
-        import scipy.signal as signal
-
-        return signal.butter(
-            order,
-            Wn=frequency,
-            btype=btype,
-            fs=self.sample_frequency,
-            output="sos",
-        )[0]
+        return butter_sos(order, frequency, btype, self.sample_frequency)
 
     def _notch(self, freq, quality):
-        import scipy.signal as signal
-
-        b, a = signal.iirnotch(freq, Q=quality, fs=self.sample_frequency)
-        return signal.tf2sos(b, a)[0]
+        return notch_sos(freq, quality, self.sample_frequency)
 
     def get_filter_sections(self):
         return self.filter_sections

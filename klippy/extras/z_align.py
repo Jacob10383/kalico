@@ -8,26 +8,32 @@
 # homing can run while the MCU alignment is active; the post-align bed rise is
 # a normal homing move.
 #
-# Example config with current Python defaults:
+# Each Z motor drops onto its own bottom switch, which levels the bed. Both
+# sides then back off together and re-approach slowly twice; how far a side
+# misses its trigger point is that switch's repeatability, which sets how
+# accurately a power-loss resume finds Z again.
+#
+# Options and their defaults; the K2 config only sets the rise:
 # [z_align]
-# quick_speed: 30  # mm/s for the MCU-side fast drop into the switches.
-# slow_speed: 10  # mm/s for the MCU-side slow settle pass.
-# rising_dist: 10  # mm lift between the fast and slow MCU passes.
-# safe_dist: 40  # mm max extra one-sided drop after the other switch triggers.
-#   These four are real bed mm and mm/s, whether or not the Z driver steps on
-#   both edges (z_align converts to pin toggles per driver).
-# filter_cnt: 10  # Consecutive switch samples required before accepting a trigger.
-# timeout: 30  # Seconds allowed for a single MCU z_align attempt.
-# retries: 5  # Max MCU retry attempts before aborting.
-# retry_tolerance: 10  # Allowed left/right mismatch in MCU-reported steps.
-# endstop_pin_z: PA15, PA8  # Bottom photoelectric switch pins, one per Z motor.
-# zd_up: 0  # Direction level that moves Z away from the switches.
-# zes_untrig: 1  # Logic level reported by an untriggered switch.
-# rise_distance: 340  # mm rise after switch alignment before final Z home.
-# rise_speed: 50  # mm/s for that long post-align rise.
-# temp_rise_max_z_accel: 200  # Temporary accel cap for the post-align rise.
-# zmax: 350  # Logical Z coordinate after MCU bottom-switch alignment: the
-#   printer's nominal height, at or above which every unit's switch sits.
+# quick_speed: 30  # mm/s, first drop onto the switches.
+# slow_speed: 10  # mm/s, the re-approaches and every lift.
+# retract_dist: 2  # mm both sides lift before each re-approach; must be
+#                  # more than the switch hysteresis.
+# safe_dist: 40  # mm one side may keep dropping after the other side's
+#                # switch triggered (a bed that tilted at power off).
+# repeat_tolerance: 0.01  # mm a side may miss its trigger point before
+#                         # the alignment is redone.
+# repeat_max: 0.5  # mm miss still accepted, with a warning, once the
+#                  # retries are used up.
+# retries: 2  # Re-runs when a side misses by more than repeat_tolerance.
+# endstop_pin_z: PA15, PA8  # Bottom switch pins, one per Z motor.
+# zes_untrig: 1  # Level an untriggered switch reads.
+# rise_distance: 340  # mm rise after alignment before the final Z home.
+# rise_speed: 50  # mm/s for that rise.
+# temp_rise_max_z_accel: 200  # Temporary accel cap for that rise.
+# zmax: 350  # Logical Z of the bed sitting on the switches.
+#
+# The direction toward the switches comes from each stepper's dir_pin.
 #
 # Once the nozzle has homed Z, z_align measures where the bottom switch is and
 # moves Klipper's Z limit by the same amount: [stepper_z] position_max +
@@ -51,14 +57,40 @@ def _klog(msg, *args, level=logging.info):
 POLL_INTERVAL = 0.010
 TEMP_RISE_MAX_Z_VELOCITY = 100.0
 TEMP_RISE_MAX_Z_ACCEL = 200.0
-STARTUP_RISE_PRIME_MAX_DIST = 0.1
-STARTUP_RISE_PRIME_SPEED = 10.0
 TILT_BIAS_FILE = '/mnt/UDISK/printer_data/z_align_tilt_bias.json'
 # A measured bottom switch further than this from zmax is a bad measurement.
 MAX_BOTTOM_FROM_ZMAX = 15.0
 # Most Z travel allowed past the measured switch, whatever position_max says.
 MAX_PAST_SWITCH = 2.5
 MAX_TILT_BIAS = 1.0
+# mm a switch that is pressed at the start may lift to release; the bed
+# pushed fully onto both switches clears them in about 2.8 mm
+LIFT_MAX_DIST = 4.0
+FAST_MAX_MARGIN = 20.0  # mm fast drop allowed beyond the Z range
+FILTER_COUNT = 10  # Consecutive switch samples, one per halfstep
+MCU_PASSES = 2  # Re-approaches per alignment
+SETTLE_TIME = 0.150  # s at rest after each stop, before the next move
+# Options of the earlier alignment, accepted so older configs load
+_IGNORED_OPTIONS = (
+    'zd_up', 'rise_max_dist', 'rise_clearance', 'fast_max_dist',
+    'filter_cnt', 'timeout', 'retry_tolerance', 'rising_dist',
+)
+MCU_Z_ALIGN_ERROR_REASONS = {
+    1: 'invalid MCU z-align configuration',
+    2: 'a bottom switch did not release after lifting',
+    3: 'a bottom switch did not trigger within the Z range',
+    4: 'one Z side dropped more than safe_dist after the other side stopped',
+    5: 'a bottom switch did not trigger again on a re-approach',
+    6: 'MCU z-align was force-stopped',
+}
+MCU_Z_ALIGN_PHASES = {1: 'clear', 2: 'fast', 3: 'retract', 4: 'slow'}
+QUERY_FORMAT = (
+    "query_z_align oid=%c quick_ticks=%u slow_ticks=%u retract=%u"
+    " safe=%u fast_max=%u lift_max=%u filter=%c settle_ticks=%u")
+STATUS_FORMAT = (
+    "z_align_status oid=%c flag=%c error=%c phase=%c start=%c end=%c"
+    " lift=%u fast0=%u fast1=%u released0=%u released1=%u"
+    " slow0_0=%u slow0_1=%u slow1_0=%u slow1_1=%u")
 
 
 class ZAlignNullEndstop:
@@ -87,20 +119,38 @@ class ZAlign:
         self.reactor = self.printer.get_reactor()
         self.gcode = self.printer.lookup_object('gcode')
         self.endstop_pin_z = config.getlist('endstop_pin_z', ('PA15', 'PA8'))
-        self.zd_up = config.getint('zd_up', 0)
+        self._channel_count = len(self.endstop_pin_z)
+        if not 1 <= self._channel_count <= 2:
+            raise self.printer.config_error(
+                'z_align supports 1 or 2 endstop_pin_z pins')
         self.zes_untrig = config.getint('zes_untrig', 1)
+        for option in _IGNORED_OPTIONS:
+            config.get(option, None)
         self.fast_drop_speed = config.getfloat('quick_speed', 30.0, above=0.0)
         self.settle_drop_speed = config.getfloat('slow_speed', 10.0, above=0.0)
-        self.mcu_rising_dist = config.getfloat('rising_dist', 10.0, above=0.0)
-        self.mcu_filter_count = config.getint('filter_cnt', 10, minval=1)
-        self.retries = config.getint('retries', 5, minval=1)
-        self.retry_tolerance = config.getint('retry_tolerance', 10, minval=0)
+        self.retract_dist = config.getfloat('retract_dist', 2.0, above=0.0)
+        self.safe_dist = config.getfloat('safe_dist', 40.0, above=0.0)
+        self.repeat_tolerance = config.getfloat(
+            'repeat_tolerance', 0.01, above=0.0)
+        self.repeat_max = config.getfloat(
+            'repeat_max', 0.5, minval=self.repeat_tolerance)
+        self.retries = config.getint('retries', 2, minval=0)
         self.rise_distance = config.getfloat('rise_distance', 340.0, above=0.0)
         self.rise_speed = config.getfloat('rise_speed', 50.0, above=0.0)
         self.temp_rise_max_z_accel = config.getfloat(
             'temp_rise_max_z_accel', TEMP_RISE_MAX_Z_ACCEL, above=0.0)
-        self.safe_dist = config.getfloat('safe_dist', 40.0, above=0.0)
-        self.timeout = config.getfloat('timeout', 30.0, above=0.0)
+        zconfig = config.getsection('stepper_z')
+        z_range = (
+            zconfig.getfloat('position_max', 360.0, note_valid=False)
+            - zconfig.getfloat('position_min', 0.0, note_valid=False))
+        self.fast_max_dist = z_range + FAST_MAX_MARGIN
+        # The fast drop, then the clear lift and every pass at slow speed
+        slow_dist = LIFT_MAX_DIST + self.retract_dist * (1 + 3 * MCU_PASSES)
+        settles = 2 + 2 * MCU_PASSES
+        self.timeout = 1.5 * (
+            self.fast_max_dist / self.fast_drop_speed
+            + slow_dist / self.settle_drop_speed
+            + settles * SETTLE_TIME) + 5.0
         self.zmax = config.getfloat('zmax', 350.0, above=0.0)
         self._toolhead = None
         self._z_align_query_cmd = None
@@ -118,8 +168,8 @@ class ZAlign:
         self._target_z = None
         self._logical_z_applied = False
         self._settle_attempt = 0
-        self._last_retry_delta_mm = 0.0
-        self._last_retry_delta_steps = 0
+        self._last_tilt_mm = 0.0
+        self._last_repeat_mm = [0.0] * self._channel_count
         self._z_tilt = None
         self._tilt_bias = 0.0
         self._learn_delta = None
@@ -151,8 +201,10 @@ class ZAlign:
             section = self.config.getsection(section_name)
             step_pin = section.get('step_pin')
             dir_pin = section.get('dir_pin')
-            if dir_pin.startswith('!'):
-                dir_pin = dir_pin[1:]
+            # Away from the switches is toward Z min, which the host drives
+            # with the DIR level equal to the pin's inversion
+            zd_up = 1 if dir_pin.startswith('!') else 0
+            dir_pin = dir_pin.lstrip('!')
             config_z_align_add = (
                 "config_z_align_add oid=%d z_indx=%d zs_pin=%s zd_pin=%s "
                 "zd_up=%d zes_pin=%s zes_untrig=%d"
@@ -161,7 +213,7 @@ class ZAlign:
                     stepper_index,
                     step_pin,
                     dir_pin,
-                    self.zd_up,
+                    zd_up,
                     endstop_pin,
                     self.zes_untrig,
                 ))
@@ -169,7 +221,7 @@ class ZAlign:
             _klog(
                 "config_z_align_add oid=%d z_indx=%d zs_pin=%s "
                 "zd_pin=%s zd_up=%d zes_pin=%s zes_untrig=%d",
-                self._oidz, stepper_index, step_pin, dir_pin, self.zd_up,
+                self._oidz, stepper_index, step_pin, dir_pin, zd_up,
                 endstop_pin, self.zes_untrig)
 
     def get_switch_states(self, state):
@@ -182,20 +234,31 @@ class ZAlign:
         self._toolhead = self.printer.lookup_object('toolhead')
         self._install_status_cache_hook()
         self._z_align_query_cmd = self._main_mcu.lookup_query_command(
-            "query_z_align oid=%c enable=%c quickSpeed=%u slowSpeed=%u"
-            " risingDist=%u filterCnt=%c safeDist=%u",
-            "z_align_status oid=%c flag=%i deltaError1=%i",
-            oid=self._oidz)
+            QUERY_FORMAT, STATUS_FORMAT, oid=self._oidz)
         self._z_align_force_stop_cmd = self._main_mcu.lookup_command(
             "z_align_force_stop oid=%c", cq=None)
+        kin = self._toolhead.get_kinematics()
         steppers = {
             stepper.get_name(): stepper
-            for stepper in self._toolhead.get_kinematics().get_steppers()
+            for stepper in kin.get_steppers()
         }
         stepper_z = steppers.get('stepper_z')
         if stepper_z is None:
             raise self.printer.config_error(
                 'z_align requires the stepper_z object')
+        channel_count = getattr(self, '_channel_count', None)
+        if channel_count is not None:
+            rails = getattr(kin, 'rails', None)
+            if rails is not None and len(rails) >= 3:
+                z_steppers = list(rails[2].get_steppers())
+            else:
+                z_steppers = [
+                    s for name, s in steppers.items()
+                    if name == 'stepper_z' or name.startswith('stepper_z')]
+            if len(z_steppers) != channel_count:
+                raise self.printer.config_error(
+                    'z_align endstop_pin_z count (%d) must match Z stepper '
+                    'count (%d)' % (channel_count, len(z_steppers)))
         self._step_distance = stepper_z.get_step_dist()
         self._reset_runtime()
 
@@ -203,14 +266,19 @@ class ZAlign:
         # The MCU z_align routine toggles each step pin itself. A driver that
         # steps on both edges moves one step per toggle; otherwise it takes
         # two toggles (a full pulse) per step.
+        z_steppers = self._z_steppers()
+        if len(z_steppers) != self._channel_count:
+            raise self.printer.config_error(
+                'z_align endstop_pin_z count (%d) must match Z stepper '
+                'count (%d)' % (self._channel_count, len(z_steppers)))
         modes = {
             stepper.get_name(): bool(stepper.get_pulse_duration()[1])
-            for stepper in self._z_steppers()}
+            for stepper in z_steppers}
         if len(set(modes.values())) > 1:
             raise self.printer.config_error(
                 'z_align needs every Z stepper in the same step mode: %s'
                 % (modes,))
-        both_edges = all(modes.values())
+        both_edges = bool(modes) and all(modes.values())
         _klog('Z steppers step on %s (%s)',
               'both edges' if both_edges else 'one edge',
               ', '.join(sorted(modes)))
@@ -343,8 +411,8 @@ class ZAlign:
         self._target_z = None
         self._logical_z_applied = False
         self._settle_attempt = 0
-        self._last_retry_delta_mm = 0.0
-        self._last_retry_delta_steps = 0
+        self._last_tilt_mm = 0.0
+        self._last_repeat_mm = [0.0] * self._channel_count
         self._z_align_status = {}
 
     def _say(self, msg):
@@ -412,17 +480,16 @@ class ZAlign:
                    for axis in ('z', 'z1'))
 
     def _calc_speed_ticks(self, speed):
-        # Ticks between step-pin toggles.
         mcu_freq = self._main_mcu._serial.msgparser.get_constant_float('CLOCK_FREQ')
-        return max(1, int((self._step_distance / speed) * mcu_freq
-                          / self._toggles_per_step))
+        return max(1, int(
+            (self._step_distance / speed) * mcu_freq / self._toggles_per_step))
+
+    def _calc_time_ticks(self, seconds):
+        mcu_freq = self._main_mcu._serial.msgparser.get_constant_float('CLOCK_FREQ')
+        return max(1, int(seconds * mcu_freq))
 
     def _calc_distance_steps(self, distance):
-        # Step-pin toggles for a distance (the MCU counts toggles).
         return max(1, int(distance / self._step_distance) * self._toggles_per_step)
-
-    def _toggles_to_mm(self, toggles):
-        return toggles * (self._step_distance or 0.0) / self._toggles_per_step
 
     def _enable_z_align_steppers(self):
         # Returns the reactor time at which the enable pins take effect.
@@ -460,27 +527,127 @@ class ZAlign:
                 'failed to force stop MCU z_align',
                 level=logging.exception)
 
-    def _consume_startup_rise_prime(self):
-        homing = self.printer.lookup_object('homing')
-        return bool(homing.consume_z_align_rise_startup_prime())
+    @property
+    def mcu_rising_dist(self):
+        """The most an alignment lifts the bed above the bottom switches: the
+        lift that releases a pressed switch, or a retract. Power-loss recovery
+        keeps the part clear of it."""
+        return max(LIFT_MAX_DIST, self.retract_dist)
+
+    @staticmethod
+    def _switch_text(bits):
+        names = [name for i, name in enumerate(('Z', 'Z1')) if bits & (1 << i)]
+        return '+'.join(names) + ' pressed' if names else 'none pressed'
 
     def _start_mcu_z_align_attempt(self):
-        quick_ticks = self._calc_speed_ticks(self.fast_drop_speed)
-        slow_ticks = self._calc_speed_ticks(self.settle_drop_speed)
-        rising_steps = self._calc_distance_steps(self.mcu_rising_dist)
-        safe_steps = self._calc_distance_steps(self.safe_dist)
         if not self._settle_attempt:
             self._settle_attempt = 1
         self._z_align_status = {}
-        self._z_align_query_cmd.send([
-            self._oidz, 1, quick_ticks, slow_ticks,
-            rising_steps, self.mcu_filter_count, safe_steps])
+        self._attempt_started = self.reactor.monotonic()
+        params = self._z_align_query_cmd.send([
+            self._oidz,
+            self._calc_speed_ticks(self.fast_drop_speed),
+            self._calc_speed_ticks(self.settle_drop_speed),
+            self._calc_distance_steps(self.retract_dist),
+            self._calc_distance_steps(self.safe_dist),
+            self._calc_distance_steps(self.fast_max_dist),
+            self._calc_distance_steps(LIFT_MAX_DIST),
+            FILTER_COUNT,
+            self._calc_time_ticks(SETTLE_TIME)])
+        if getattr(self, '_state', 'mcu_start') != 'mcu_start':
+            # Aborted or shut down while the start query was in flight
+            self._force_stop_mcu_z_align()
+            return
+        start = int((params or {}).get('start', 0) or 0)
+        _klog('MCU z-align attempt %d/%d start: %s, %s; fast %.1f mm/s,'
+              ' slow %.1f mm/s, retract %.2f mm, safe %.1f mm, fast_max %.1f mm,'
+              ' lift_max %.1f mm',
+              self._settle_attempt, self.retries + 1, self._switch_text(start),
+              'lifting to release first' if start else 'dropping first',
+              self.fast_drop_speed, self.settle_drop_speed, self.retract_dist,
+              self.safe_dist, self.fast_max_dist, LIFT_MAX_DIST)
+        # A rejected start is answered with its final status
+        if params and int(params.get('flag', 0) or 0):
+            self._z_align_status = dict(params)
         self._phase_deadline = self.reactor.monotonic() + self.timeout
         self._state = 'mcu_wait'
 
+    def _alignment_result(self, status):
+        """Corrected tilt and each side's miss on the two re-approaches."""
+        step = self._step_distance or 0.0
+        expected = (
+            self._calc_distance_steps(self.retract_dist)
+            // self._toggles_per_step)
+
+        def steps(key):
+            return int(status.get(key, 0) or 0)
+
+        tilt = (
+            (steps('fast0') - steps('fast1')) * step
+            if self._channel_count > 1 else 0.0)
+        misses = [
+            [abs(steps('slow%d_%d' % (p, side)) - expected) * step
+             for side in range(self._channel_count)]
+            for p in range(MCU_PASSES)]
+        return tilt, misses
+
+    def _error_limit(self, status):
+        """The distance limit an MCU z-align error stopped at, in mm."""
+        error = int(status.get('error', 0) or 0)
+        phase = int(status.get('phase', 0) or 0)
+        if error == 2:
+            return LIFT_MAX_DIST if phase == 1 else self.retract_dist
+        return {3: self.fast_max_dist, 4: self.safe_dist,
+                5: 2.0 * self.retract_dist}.get(error)
+
+    def _mcu_z_align_trace(self, status):
+        step = self._step_distance or 0.0
+        toggle_mm = step / float(self._toggles_per_step)
+        sides = ('Z', 'Z1')[:self._channel_count]
+
+        def steps(key):
+            return int(status.get(key, 0) or 0)
+
+        started = getattr(self, '_attempt_started', None)
+        elapsed = (self.reactor.monotonic() - started
+                   if started is not None else 0.0)
+        if steps('flag') == 1:
+            outcome = 'ok'
+        else:
+            outcome = 'failed: %s' % (MCU_Z_ALIGN_ERROR_REASONS.get(
+                steps('error'), 'error %d' % (steps('error'),)),)
+            limit = self._error_limit(status)
+            if limit is not None:
+                outcome += ' (limit %.2fmm)' % (limit,)
+        phase = steps('phase')
+        ok = steps('flag') == 1
+        parts = ['%s in %.1fs, phase %s' % (
+                     outcome, elapsed, MCU_Z_ALIGN_PHASES.get(phase, 'start')),
+                 'start %s, end %s' % (self._switch_text(steps('start')),
+                                       self._switch_text(steps('end')))]
+        # Only the stages the run reached
+        if steps('start') and (ok or phase > 1):
+            parts.append('release lift %.4fmm' % (steps('lift') * toggle_mm,))
+        if ok or phase >= 2:
+            parts.append('fast drop ' + ' / '.join(
+                '%s %.4f' % (name, steps('fast%d' % i) * step)
+                for i, name in enumerate(sides)) + ' mm')
+        if ok or phase >= 4:
+            parts.append('retract release ' + ' / '.join(
+                '%s %.4f' % (name, steps('released%d' % i) * toggle_mm)
+                for i, name in enumerate(sides)) + ' mm')
+        if ok:
+            _tilt, misses = self._alignment_result(status)
+            parts.append('re-approach miss ' + ' / '.join(
+                '%s %.4f,%.4f' % (name, misses[0][i], misses[1][i])
+                for i, name in enumerate(sides)) + ' mm')
+        return '; '.join(parts)
+
     def _poll_mcu_z_align(self, eventtime):
         if self._phase_deadline is not None and eventtime > self._phase_deadline:
-            _klog("timeout waiting status=%s", self._z_align_status)
+            _klog('MCU z-align attempt %d/%d timed out after %.0fs; last'
+                  ' status %s', self._settle_attempt, self.retries + 1,
+                  self.timeout, self._z_align_status)
             self._force_stop_mcu_z_align()
             self._fail(
                 'timed out waiting for MCU z_align',
@@ -490,53 +657,56 @@ class ZAlign:
         flag = int(status.get('flag', 0) or 0)
         if flag == 0:
             return eventtime + POLL_INTERVAL
-        _klog('MCU z-align attempt %d/%d status=%s',
-              self._settle_attempt, self.retries, status)
-        if flag == 2:
+        attempts = self.retries + 1
+        _klog('MCU z-align attempt %d/%d: %s',
+              self._settle_attempt, attempts,
+              self._mcu_z_align_trace(status))
+        if flag != 1:
+            # Mechanical or safety failures; a retry would repeat them
+            reason = MCU_Z_ALIGN_ERROR_REASONS.get(
+                int(status.get('error', 0) or 0),
+                'MCU z-align reported an error')
             self._force_stop_mcu_z_align()
-            if self._settle_attempt >= self.retries:
-                self._fail(
-                    'MCU z_align reported photoelectric error'
-                    ' after %d/%d attempts'
-                    % (self._settle_attempt, self.retries),
-                    request_homing_abort=True)
-                return self.reactor.NEVER
-            self._say(
-                'mcu z_align reported photoelectric error; retrying attempt %d/%d'
-                % (self._settle_attempt + 1, self.retries))
+            self._fail('MCU z-align: %s' % (reason,),
+                       request_homing_abort=True)
+            return self.reactor.NEVER
+        tilt, misses = self._alignment_result(status)
+        repeat = misses[-1]
+        worst = max(repeat)
+        self._last_tilt_mm = tilt
+        self._last_repeat_mm = list(repeat)
+        if worst > self.repeat_tolerance and self._settle_attempt < attempts:
             self._settle_attempt += 1
+            self._say(
+                'alignment repeatability %.4fmm is over %.4fmm;'
+                ' retrying (attempt %d/%d)'
+                % (worst, self.repeat_tolerance, self._settle_attempt,
+                   attempts))
             self._phase_deadline = None
             self._state = 'mcu_start'
             return self.reactor.NOW
-        delta_steps = int(status.get('deltaError1', 0) or 0)
-        delta_mm = self._toggles_to_mm(delta_steps)
-        self._last_retry_delta_steps = delta_steps
-        self._last_retry_delta_mm = delta_mm
-        tolerance_mm = self._toggles_to_mm(self.retry_tolerance)
-        if abs(delta_steps) <= self.retry_tolerance:
-            self._say(
-                'MCU z-align attempt %d/%d: delta %.4fmm'
-                % (self._settle_attempt, self.retries, delta_mm))
-            self._phase_deadline = None
-            self._prepared_zmax = self.zmax
-            self._target_z = max(0.0, self._prepared_zmax - self.rise_distance)
-            self._state = 'prepared'
-            return self.reactor.NEVER
-        if self._settle_attempt >= self.retries:
+        if worst > self.repeat_max:
             self._fail(
-                'MCU z-align delta %.4fmm exceeded tolerance %.4fmm'
-                ' after %d/%d attempts'
-                % (delta_mm, tolerance_mm, self._settle_attempt, self.retries),
+                'MCU z-align repeatability %.4fmm is over repeat_max %.4fmm'
+                ' after %d attempts'
+                % (worst, self.repeat_max, self._settle_attempt),
                 request_homing_abort=True)
             return self.reactor.NEVER
-        self._settle_attempt += 1
-        self._say(
-            'MCU z-align attempt %d/%d: delta %.4fmm exceeds tolerance %.4fmm;'
-            ' retrying attempt %d/%d'
-            % (self._settle_attempt - 1, self.retries,
-               delta_mm, tolerance_mm, self._settle_attempt, self.retries))
-        self._state = 'mcu_start'
-        return self.reactor.NOW
+        if self._channel_count > 1:
+            msg = ('tilt corrected %.2fmm, repeatability Z %.4f / Z1 %.4f mm'
+                   % (abs(tilt), repeat[0], repeat[1]))
+        else:
+            msg = 'repeatability Z %.4f mm' % (repeat[0],)
+        if worst > self.repeat_tolerance:
+            msg += ('; over %.4fmm after %d attempts, so a power-loss'
+                    ' resume may be less accurate'
+                    % (self.repeat_tolerance, self._settle_attempt))
+        self._say(msg)
+        self._phase_deadline = None
+        self._prepared_zmax = self.zmax
+        self._target_z = max(0.0, self._prepared_zmax - self.rise_distance)
+        self._state = 'prepared'
+        return self.reactor.NEVER
 
     def _get_z_home_endstops(self):
         kin = self._toolhead.get_kinematics()
@@ -590,9 +760,10 @@ class ZAlign:
                 return self.reactor.NEVER
         except Exception:
             _klog('crashed', level=logging.exception)
-            self._fail(
-                'crashed; check klippy.log',
-                request_homing_abort=True)
+            if self._state != 'error':
+                self._fail(
+                    'crashed; check klippy.log',
+                    request_homing_abort=True)
             return self.reactor.NEVER
 
     def is_active(self):
@@ -627,8 +798,8 @@ class ZAlign:
                 return {
                     'prepared_zmax': self._prepared_zmax,
                     'target_z': self._target_z,
-                    'delta_steps': self._last_retry_delta_steps,
-                    'delta_mm': self._last_retry_delta_mm,
+                    'tilt_mm': self._last_tilt_mm,
+                    'repeatability_mm': list(self._last_repeat_mm),
                     'skipped': False,
                     'z_known': self._is_toolhead_z_homed(),
                 }
@@ -773,7 +944,6 @@ class ZAlign:
                 or target_z < z_min
                 or target_z > min(ceiling, z_limit - margin)):
             raise self.printer.command_error('Invalid targeted Z rise')
-        run_startup_prime = self._consume_startup_rise_prime()
         z_limit_snapshot = None
         try:
             self._state = 'blocking_rise'
@@ -790,29 +960,6 @@ class ZAlign:
             pos = list(self._toolhead.get_position())
             self._logical_z_applied = True
             self._target_z = target_z
-            if run_startup_prime:
-                prime_dist = min(
-                    STARTUP_RISE_PRIME_MAX_DIST,
-                    max(0.1, self.mcu_rising_dist * 0.5))
-                prime_start = list(pos)
-                prime_start[2] = reference_z - prime_dist
-                self._toolhead.set_position(prime_start, homing_axes="z")
-                # A restored frame's switch can sit past position_max; the
-                # next set_position puts the normal limit back.
-                kin = self._toolhead.get_kinematics()
-                kin.limits[2] = (kin.limits[2][0],
-                                 max(kin.limits[2][1], reference_z))
-                prime_target = list(prime_start)
-                prime_target[2] = reference_z
-                _klog(
-                    'priming first %s Z move after restart dist=%.3f speed=%.3f',
-                    'normal' if monitored else 'unmonitored',
-                    prime_dist, STARTUP_RISE_PRIME_SPEED)
-                prime_hmove = HomingMove(
-                    self.printer, endstops, self._toolhead, gcmd)
-                prime_hmove.homing_move(
-                    prime_target, STARTUP_RISE_PRIME_SPEED,
-                    triggered=monitored, check_triggered=False)
             pos[2] = reference_z
             self._toolhead.set_position(pos, homing_axes="z")
             self._record_bottom_anchor()
@@ -896,15 +1043,14 @@ class ZAlign:
         return {
             'bottom_z': bottom_z,
             'z_limit': z_limit,
-            'rising_dist': self.mcu_rising_dist,
             'endstop_pin_status': list(self.endstop_pin_status),
             'state': self._state,
             'target_z': self._target_z,
             'prepared_zmax': self._prepared_zmax,
             'z_known': z_known,
             'logical_z_applied': self._logical_z_applied,
-            'last_retry_delta_steps': self._last_retry_delta_steps,
-            'last_retry_delta_mm': self._last_retry_delta_mm,
+            'last_tilt_mm': self._last_tilt_mm,
+            'last_repeatability_mm': list(self._last_repeat_mm),
             'error': self._error or '',
         }
 

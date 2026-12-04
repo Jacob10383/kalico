@@ -484,10 +484,12 @@ class LoadCellSampleCollector:
             self._completion = self._reactor.completion()
             result = self._completion.wait(waketime=wake_time)
             if result is None:
-                self._finish_collecting()
+                samples, err = self._finish_collecting()
+                errors, overflows = err if err else (0, 0)
                 raise self._printer.command_error(
-                    f"LoadCellSampleCollector timed out! Errors: {self._errors},"
-                    f" Overflows: {self._overflows}"
+                    f"LoadCellSampleCollector timed out! Collected "
+                    f"{len(samples)} samples, Errors: {errors},"
+                    f" Overflows: {overflows}"
                 )
         return self._finish_collecting()
 
