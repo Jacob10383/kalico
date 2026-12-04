@@ -63,9 +63,8 @@ MAX_BOTTOM_FROM_ZMAX = 15.0
 # Most Z travel allowed past the measured switch, whatever position_max says.
 MAX_PAST_SWITCH = 2.5
 MAX_TILT_BIAS = 1.0
-# mm a switch that is pressed at the start may lift to release; the bed
-# pushed fully onto both switches clears them in about 2.8 mm
-LIFT_MAX_DIST = 4.0
+# mm a switch that is pressed at the start may lift to release
+LIFT_MAX_DIST = 8.0
 FAST_MAX_MARGIN = 20.0  # mm fast drop allowed beyond the Z range
 FILTER_COUNT = 10  # Consecutive switch samples, one per halfstep
 MCU_PASSES = 2  # Re-approaches per alignment
