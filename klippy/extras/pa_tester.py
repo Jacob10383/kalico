@@ -5,12 +5,15 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import array
 import bisect
 import collections
 import importlib
 import logging
 import math
 import multiprocessing
+import os
+import pickle
 import sys
 import time
 import traceback
@@ -19,6 +22,9 @@ from klippy import chelper, queuelogger, toolhead
 
 MoveData = collections.namedtuple(
     'MoveData', ('print_time', 'move_t', 'start_v', 'accel'))
+
+ForceSamples = collections.namedtuple(
+    'ForceSamples', ('times', 'forces', 'is_sorted'), defaults=(False,))
 
 FitResult = collections.namedtuple(
     'FitResult', ('tau', 'status', 'mse', 'n_evals', 'n_fits', 'solutions'))
@@ -324,20 +330,9 @@ class PACalibrationDataCollector:
         self.printer = printer
         self.extruder = extruder
         self.loadcell = loadcell
-        self.force_samples = []
         self.trapq_moves = []
         self._moves = {}
         self._start_time = 0.
-        self._collecting = self._stopped = False
-
-    def _on_loadcell_data(self, msg):
-        if not self._collecting:
-            self._stopped = True
-            return False
-        data = msg.get('data')
-        if data is not None:
-            self.force_samples.extend(data)
-        return True
 
     def _collect_trapq(self, start_time, end_time):
         ffi_main, ffi_lib = chelper.get_ffi()
@@ -374,32 +369,58 @@ class PACalibrationDataCollector:
         toolhead = self.printer.lookup_object('toolhead')
         reactor = self.printer.get_reactor()
         start_time = toolhead.get_last_move_time()
-        self.force_samples = []
+        # Per-capture buffers and state: if a prior capture timed out before
+        # its callback ran again, its state stays inactive and cannot append
+        # into a reused collector's next run.
+        times = array.array('d')
+        forces = array.array('d')
+        state = [True, False, False]  # [collecting, stopped, out_of_order]
+
+        def on_loadcell_data(msg):
+            if not state[0]:
+                state[1] = True
+                return False
+            data = msg.get('data')
+            if data is not None:
+                prev = times[-1] if times else -math.inf
+                for s in data:
+                    t = s[0]
+                    if t < prev:
+                        state[2] = True
+                    prev = t
+                    times.append(t)
+                    forces.append(s[1])
+            return True
+
         self._moves = {}
         self._start_time = start_time
-        self._stopped = False
-        self._collecting = True
-        self.loadcell.add_client(self._on_loadcell_data)
+        self.loadcell.add_client(on_loadcell_data)
         poll_timer = reactor.register_timer(
                 self._poll_trapq, reactor.monotonic() + TRAPQ_POLL_TIME)
         try:
             run_test_cb()
+            end_time = toolhead.get_last_move_time()
+            timeout = reactor.monotonic() + 2.
+            while not state[1]:
+                if reactor.monotonic() > timeout:
+                    break
+                if times and times[-1] >= end_time:
+                    state[0] = False
+                reactor.pause(reactor.monotonic() + 0.05)
+        except:
+            self._moves = {}
+            raise
         finally:
+            state[0] = False
             reactor.unregister_timer(poll_timer)
-        end_time = toolhead.get_last_move_time()
-        timeout = reactor.monotonic() + 2.
-        while not self._stopped:
-            if reactor.monotonic() > timeout:
-                break
-            if self.force_samples and self.force_samples[-1][0] >= end_time:
-                self._collecting = False
-            reactor.pause(reactor.monotonic() + 0.05)
         self._merge_trapq(start_time, end_time)
-        self.trapq_moves = sorted(
+        moves = sorted(
                 (m for m in self._moves.values()
                  if m.print_time < end_time),
                 key=lambda m: m.print_time)
-        return self.force_samples, self.trapq_moves
+        self._moves = {}
+        self.trapq_moves = []
+        return ForceSamples(times, forces, not state[2]), moves
 
 
 class TriangularWindowFilter:
@@ -434,14 +455,34 @@ def detect_force_sign(all_samples, all_moves):
         return None
     cv_moves = [m for m in all_moves if m.accel == 0.0]
     last_moves = cv_moves[-2:]
-    if not last_moves:
+    if len(last_moves) < 2:
         return None
-    times = (last_moves[0].print_time, last_moves[1].print_time,
-             last_moves[1].print_time + last_moves[1].move_t)
-    last_move_samples = [s[1] for s in all_samples
-                         if times[1] <= s[0] < times[2]]
-    prev_move_samples = [s[1] for s in all_samples
-                         if times[0] <= s[0] < times[1]]
+    t0 = last_moves[0].print_time
+    t1 = last_moves[1].print_time
+    t2 = t1 + last_moves[1].move_t
+    if isinstance(all_samples, ForceSamples):
+        sample_times = all_samples.times
+        sample_forces = all_samples.forces
+        if not sample_times:
+            return None
+        if all_samples.is_sorted:
+            i0 = bisect.bisect_left(sample_times, t0)
+            i1 = bisect.bisect_left(sample_times, t1, i0)
+            i2 = bisect.bisect_left(sample_times, t2, i1)
+            prev_move_samples = sample_forces[i0:i1]
+            last_move_samples = sample_forces[i1:i2]
+        else:
+            prev_move_samples = []
+            last_move_samples = []
+            for i in range(len(sample_times)):
+                t = sample_times[i]
+                if t0 <= t < t1:
+                    prev_move_samples.append(sample_forces[i])
+                elif t1 <= t < t2:
+                    last_move_samples.append(sample_forces[i])
+    else:
+        last_move_samples = [s[1] for s in all_samples if t1 <= s[0] < t2]
+        prev_move_samples = [s[1] for s in all_samples if t0 <= s[0] < t1]
     if len(last_move_samples) < 2 or len(prev_move_samples) < 2:
         return None
     diff = (sum(prev_move_samples) / len(prev_move_samples)
@@ -462,10 +503,30 @@ def velocity_key(v, places=4):
 
 
 def _match_samples_to_moves(moves, all_samples, move_extra_window=0.):
-    if not all_samples:
-        return []
-    all_samples.sort(key=lambda s: s[0])
-    sample_times = [s[0] for s in all_samples]
+    if isinstance(all_samples, ForceSamples):
+        sample_times = all_samples.times
+        sample_forces = all_samples.forces
+        if not sample_times:
+            return []
+        if not all_samples.is_sorted and len(sample_times) > 1:
+            prev = sample_times[0]
+            for i in range(1, len(sample_times)):
+                cur = sample_times[i]
+                if cur < prev:
+                    order = sorted(range(len(sample_times)),
+                                   key=sample_times.__getitem__)
+                    sample_times = array.array(
+                        'd', (sample_times[j] for j in order))
+                    sample_forces = array.array(
+                        'd', (sample_forces[j] for j in order))
+                    break
+                prev = cur
+    else:
+        if not all_samples:
+            return []
+        ordered = sorted(all_samples, key=lambda s: s[0])
+        sample_times = array.array('d', (s[0] for s in ordered))
+        sample_forces = array.array('d', (s[1] for s in ordered))
     half_window = 0.5 * move_extra_window
     results = []
     for idx, (move, window_accel, from_velocity) in enumerate(moves):
@@ -473,12 +534,11 @@ def _match_samples_to_moves(moves, all_samples, move_extra_window=0.):
         end_time = move.print_time + move.move_t
         lo = bisect.bisect_left(sample_times, start_time - half_window)
         hi = bisect.bisect_right(sample_times, end_time + half_window)
-        window = all_samples[lo:hi]
-        if window:
+        if hi > lo:
             results.append(WindowData(
                 velocity=move.start_v + move.accel * move.move_t,
-                times=[s[0] for s in window],
-                data=[s[1] for s in window],
+                times=sample_times[lo:hi],
+                data=sample_forces[lo:hi],
                 accel=window_accel, idx=idx, from_velocity=from_velocity))
     return results
 
@@ -534,38 +594,85 @@ def _group_windows_by_base_step(windows, base_velocity, flow_velocities):
     return vel_groups
 
 
+def _bg_process_worker(child_conn, method, args):
+    queuelogger.clear_bg_logging()
+    try:
+        res = method(*args)
+        payload = pickle.dumps((False, res), protocol=pickle.HIGHEST_PROTOCOL)
+    except:
+        payload = pickle.dumps((True, traceback.format_exc()),
+                               protocol=pickle.HIGHEST_PROTOCOL)
+    try:
+        fd = child_conn.fileno()
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    except OSError:
+        pass
+    finally:
+        child_conn.close()
+
+
 def _background_process_exec(printer, method, args):
     if printer is None:
         return method(*args)
-    parent_conn, child_conn = multiprocessing.Pipe()
-    def wrapper():
-        queuelogger.clear_bg_logging()
-        try:
-            res = method(*args)
-        except:
-            child_conn.send((True, traceback.format_exc()))
-            child_conn.close()
-            return
-        child_conn.send((False, res))
-        child_conn.close()
-    calc_proc = multiprocessing.Process(target=wrapper)
+    parent_conn, child_conn = multiprocessing.Pipe(duplex=False)
+    calc_proc = multiprocessing.Process(
+        target=_bg_process_worker, args=(child_conn, method, args))
     calc_proc.daemon = True
-    calc_proc.start()
-    reactor = printer.get_reactor()
-    gcode = printer.lookup_object("gcode")
-    eventtime = last_report_time = reactor.monotonic()
-    while calc_proc.is_alive() and not parent_conn.poll():
-        if eventtime > last_report_time + 5.:
-            last_report_time = eventtime
-            gcode.respond_info("Wait for calculations..", log=False)
-        eventtime = reactor.pause(eventtime + .1)
-    status, recv = parent_conn.recv()
-    if status:
-        raise printer.command_error(
-            "Error in remote calculation: %s" % (recv,))
-    calc_proc.join()
-    parent_conn.close()
-    return recv
+    started = False
+    try:
+        os.set_blocking(parent_conn.fileno(), False)
+        calc_proc.start()
+        started = True
+        child_conn.close()
+        reactor = printer.get_reactor()
+        gcode = printer.lookup_object("gcode")
+        eventtime = last_report_time = reactor.monotonic()
+        read_fd = parent_conn.fileno()
+        chunks = []
+        eof = False
+        while not eof:
+            while True:
+                try:
+                    chunk = os.read(read_fd, 65536)
+                except BlockingIOError:
+                    break
+                except OSError as exc:
+                    raise printer.command_error(
+                        "Background calculation read failed: %s" % (exc,))
+                if not chunk:
+                    eof = True
+                    break
+                chunks.append(chunk)
+            if eof:
+                break
+            if eventtime > last_report_time + 5.:
+                last_report_time = eventtime
+                gcode.respond_info("Wait for calculations..", log=False)
+            eventtime = reactor.pause(eventtime + .05)
+        try:
+            status, recv = pickle.loads(b"".join(chunks))
+        except Exception as exc:
+            raise printer.command_error(
+                "Background calculation exited unexpectedly "
+                "(exitcode=%s, %s)" % (calc_proc.exitcode, exc))
+        if status:
+            raise printer.command_error(
+                "Error in remote calculation: %s" % (recv,))
+        return recv
+    finally:
+        child_conn.close()
+        parent_conn.close()
+        if started:
+            if calc_proc.is_alive():
+                calc_proc.terminate()
+            calc_proc.join(timeout=1.0)
+            if calc_proc.is_alive():
+                calc_proc.kill()
+                calc_proc.join(timeout=1.0)
+        calc_proc.close()
 
 
 _PreparedWindow = collections.namedtuple(
