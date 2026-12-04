@@ -2957,6 +2957,7 @@
 <li><a href="Config_Reference.html#danger-options"><code>[danger_options]</code></a> - New configuration options to adjust Kalico values that were previously hidden</li>
 <li>Additional kinematics versions enabled per-axis acceleration, see <a href="Config_Reference.html#cartesian-kinematics-with-limits-for-x-and-y-axes">limited_cartesian</a> and <a href="Config_Reference.html#corexy-kinematics-with-limits-for-x-and-y-axes">limited_corexy</a></li>
 <li><code>--rotate-log-at-restart</code> can be added to your Kalico start script or service to force log rotation every restart.</li>
+<li>Rotated logs are kept until they total 256 MB, oldest deleted first.</li>
 <li><a href="Config_Reference.html#virtual_sdcard"><code>[virtual_sdcard] with_subdirs</code></a> enables scanning of subdirectories for .gcode files, for the menu and M20/M23 commands</li>
 <li><a href="Config_Reference.html#firmware_retraction"><code>[firmware_retraction] z_hop_height</code></a> adds an automatic z hop when using firmware retraction</li>
 <li><a href="Config_Reference.html#configuration-references"><code>[constants]</code> and <code>${constants.value}</code></a> allow re-using values in your configuration</li>
