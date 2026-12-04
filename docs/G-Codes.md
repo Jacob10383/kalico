@@ -1527,6 +1527,55 @@ Palette 2 once the loading has been completed. This command is the
 same as pressing **Smart Load** directly on the Palette 2 screen after
 the filament load is complete.
 
+### [pa_tester]
+
+The following commands are available when a
+[pa_tester config section](Config_Reference.md#pa_tester) is enabled:
+
+#### TEST_PRESSURE_ADVANCE
+`TEST_PRESSURE_ADVANCE [METHOD=<method>] [EXTRUDER=<name>]
+[FORCE_SENSOR=<name>] [PA_RANGE=<min>,<max>] [SLOW_FLOW=<flow>]
+[HIGH_FLOW=<flow>] [FLOWS=<flow>,<flow>,...] [MAX_FLOW=<flow>]
+[MIN_FLOW=<flow>] [BASE_FLOW=<flow>] [PURGE_LENGTH=<length>]
+[SEGMENT_TIME=<time>] [TEST_REPETITIONS=<count>]
+[FILTER_WINDOW=<window>] [EXTRUDE_FORCE_SIGN=<sign>]`: Measure the
+optimal Pressure Advance using a load cell force sensor. The METHOD
+parameter selects the calibration method (default: `step_response`).
+The `search_overshoot` method additionally accepts `PA_RANGE` to
+constrain the search range. The `step_response` method reports the
+Pressure Advance measured at each tested flow. `FLOWS` replaces
+`SLOW_FLOW` and `HIGH_FLOW` with a list of flow rates in mm^3/s, and
+`MAX_FLOW` picks the flows instead: steps from `MIN_FLOW` (default 2)
+up to `MAX_FLOW` at a roughly constant ratio, closest together at low
+flows where Pressure Advance changes fastest. Both are only supported
+by `step_response`. Each tested flow is stepped into from `BASE_FLOW`
+and back out to it `TEST_REPETITIONS` times, the way a printed feature
+speeds up out of one corner and slows down into the next. Both steps are
+fitted together into one Pressure Advance per flow, and the values
+fitted from the speed-up and slow-down steps alone are printed next to
+it. `BASE_FLOW` should be close to the flow at corners (default: the
+`base_flow` config option) and must differ from every tested flow. When
+more than one flow is measured, the results are also printed as an
+OrcaSlicer adaptive pressure advance model. With three or more flows,
+the model rows come from a curve `pressure_advance = k * flow^-n`
+fitted through the measured values, weighted by how much plastic a
+Pressure Advance error moves at each flow, and flows far off the curve
+are reported.
+The measured value is stored in the pa_tester status but is not applied.
+See configuration reference for descriptions of the configuration options
+that can be overridden via the parameters of this command.
+
+#### PA_CALIBRATE
+`PA_CALIBRATE [METHOD=<method>] [EXTRUDER=<name>] [FORCE_SENSOR=<name>]
+[PA_RANGE=<min>,<max>] [SLOW_FLOW=<flow>] [HIGH_FLOW=<flow>]
+[FLOWS=<flow>,<flow>,...] [MAX_FLOW=<flow>] [MIN_FLOW=<flow>]
+[BASE_FLOW=<flow>] [PURGE_LENGTH=<length>] [SEGMENT_TIME=<time>]
+[TEST_REPETITIONS=<count>] [FILTER_WINDOW=<window>]
+[EXTRUDE_FORCE_SIGN=<sign>]`: Similarly to `TEST_PRESSURE_ADVANCE`,
+measures the optimal Pressure Advance using a load cell force sensor.
+In addition, the measured optimal pressure advance value is applied to
+the tested extruder immediately.
+
 ### [pid_calibrate]
 
 The pid_calibrate module is automatically loaded if a heater is defined

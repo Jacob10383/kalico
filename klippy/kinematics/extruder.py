@@ -10,12 +10,65 @@ from klippy import chelper, stepper
 
 from ..extras.danger_options import get_danger_options
 
+PA_CURVE_DEFAULT_MIN_FLOW = 1.0
+PA_CURVE_DEFAULT_MAX_FLOW = 50.0
+PA_CURVE_MIN_KNOTS = 129
+PA_CURVE_MAX_KNOTS = 1025
+PA_MAX_SMOOTH_TIME = 10.0
+PA_LIVE_HOLD_TIME = 1.5
+
+
+def _build_power_law_curve(
+    advance, flow_exponent, min_flow, max_flow, filament_area
+):
+    if not (advance > 0.0 and 0.0 < flow_exponent < 1.0):
+        raise ValueError("Invalid power-law pressure advance parameters")
+    if not (min_flow > 0.0 and max_flow > min_flow and filament_area > 0.0):
+        raise ValueError("Invalid flow bounds for pressure advance curve")
+    n_knots = min(
+        PA_CURVE_MAX_KNOTS,
+        max(
+            PA_CURVE_MIN_KNOTS,
+            int(math.ceil(2.0 * max_flow / min_flow)) + 1,
+        ),
+    )
+    v_max = max_flow / filament_area
+    vel_step = v_max / (n_knots - 1)
+    q0_2 = min_flow * min_flow
+    half_neg_n = -0.5 * flow_exponent
+    advances = [0.0] * n_knots
+    slopes = [0.0] * n_knots
+    for i in range(n_knots):
+        v = i * vel_step
+        q = v * filament_area
+        r2 = q * q + q0_2
+        pa = advance * (r2**half_neg_n)
+        advances[i] = v * pa
+        slopes[i] = pa * (1.0 - flow_exponent * (q * q) / r2)
+    for i in range(n_knots - 1):
+        dy = advances[i + 1] - advances[i]
+        limit = 3.0 * dy
+        if (
+            vel_step * slopes[i] > limit
+            or vel_step * slopes[i + 1] > limit
+        ):
+            raise ValueError(
+                "MIN_FLOW (%.3f) is too small relative to MAX_FLOW (%.3f)"
+                % (min_flow, max_flow)
+            )
+    return n_knots, vel_step, advances, slopes
+
 
 class ExtruderStepper:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.name = config.get_name().split()[-1]
         self.pressure_advance = self.pressure_advance_smooth_time = 0.0
+        self.pressure_advance_flow_exponent = 0.0
+        self.pressure_advance_min_flow = PA_CURVE_DEFAULT_MIN_FLOW
+        self.pressure_advance_max_flow = PA_CURVE_DEFAULT_MAX_FLOW
+        self._last_live_pa = None
+        self._last_live_pa_time = 0.0
         self.config_pa = config.getfloat("pressure_advance", 0.0, minval=0.0)
         self.config_smooth_time = config.getfloat(
             "pressure_advance_smooth_time",
@@ -71,9 +124,51 @@ class ExtruderStepper:
     def _handle_connect(self):
         self._set_pressure_advance(self.config_pa, self.config_smooth_time)
 
+    def _eval_live_pa(self, flow):
+        n = self.pressure_advance_flow_exponent
+        q0_2 = self.pressure_advance_min_flow**2
+        q = min(max(0.0, flow), self.pressure_advance_max_flow)
+        r2 = q * q + q0_2
+        pa = self.pressure_advance * (r2 ** (-0.5 * n))
+        if flow > q:
+            tail_m = pa * (1.0 - n * (q * q) / r2)
+            pa = (q * pa + tail_m * (flow - q)) / flow
+        return round(pa, 4)
+
+    def _get_live_pressure_advance(self, eventtime):
+        if not (self.pressure_advance and self.pressure_advance_flow_exponent):
+            return self.pressure_advance
+        mr = self.printer.lookup_object("motion_report", None)
+        th = self.printer.lookup_object("toolhead", None)
+        if mr is not None and th is not None:
+            active = th.get_extruder()
+            if (
+                active.get_name() == (self.motion_queue or self.name)
+                and hasattr(active, "filament_area")
+            ):
+                vel = mr.get_status(eventtime).get("live_extruder_velocity", 0.0)
+                if vel > 0.0:
+                    self._last_live_pa = self._eval_live_pa(
+                        vel * active.filament_area
+                    )
+                    self._last_live_pa_time = eventtime
+                    return self._last_live_pa
+        if (
+            self._last_live_pa is not None
+            and eventtime - self._last_live_pa_time < PA_LIVE_HOLD_TIME
+        ):
+            return self._last_live_pa
+        self._last_live_pa = None
+        return self._eval_live_pa(0.0)
+
     def get_status(self, eventtime):
         return {
-            "pressure_advance": self.pressure_advance,
+            "pressure_advance": self._get_live_pressure_advance(eventtime),
+            "pressure_advance_base": self.pressure_advance,
+            "pressure_advance_flow_exponent": (
+                self.pressure_advance_flow_exponent
+            ),
+            "pressure_advance_min_flow": self.pressure_advance_min_flow,
             "smooth_time": self.pressure_advance_smooth_time,
             "motion_queue": self.motion_queue,
         }
@@ -108,34 +203,123 @@ class ExtruderStepper:
         _, rotation_dist = self.stepper.get_rotation_distance()
         return rotation_dist
 
-    def _set_pressure_advance(self, pressure_advance, smooth_time):
+    def _get_filament_area(self):
+        extruder = None
+        if self.motion_queue:
+            extruder = self.printer.lookup_object(self.motion_queue, None)
+        if extruder is None:
+            extruder = self.printer.lookup_object(self.name, None)
+        if extruder is None or not hasattr(extruder, "filament_area"):
+            extruder = self.printer.lookup_object("toolhead").get_extruder()
+        if not hasattr(extruder, "filament_area"):
+            raise self.printer.command_error(
+                "Unable to determine filament area for '%s'" % (self.name,)
+            )
+        return extruder.filament_area
+
+    def _set_pressure_advance(
+        self,
+        pressure_advance,
+        smooth_time,
+        flow_exponent=0.0,
+        min_flow=None,
+        max_flow=None,
+    ):
+        if min_flow is None:
+            min_flow = self.pressure_advance_min_flow
+        if max_flow is None:
+            max_flow = self.pressure_advance_max_flow
         old_smooth_time = self.pressure_advance_smooth_time
         if not self.pressure_advance:
             old_smooth_time = 0.0
         new_smooth_time = smooth_time
         if not pressure_advance:
             new_smooth_time = 0.0
+            flow_exponent = 0.0
+        use_curve = bool(pressure_advance and flow_exponent)
         toolhead = self.printer.lookup_object("toolhead")
         ffi_main, ffi_lib = chelper.get_ffi()
-        espa = ffi_lib.extruder_set_pressure_advance
-        if new_smooth_time != old_smooth_time:
-            # Need full kinematic flush to change the smooth time
-            toolhead.flush_step_generation()
-            espa(self.sk_extruder, 0.0, pressure_advance, new_smooth_time)
-            motion_queuing = self.printer.lookup_object("motion_queuing")
-            motion_queuing.check_step_generation_scan_windows()
-        else:
-            toolhead.register_lookahead_callback(
-                lambda print_time: espa(
-                    self.sk_extruder,
-                    print_time,
-                    pressure_advance,
-                    new_smooth_time,
+        if use_curve:
+            if new_smooth_time > PA_MAX_SMOOTH_TIME:
+                raise self.printer.command_error(
+                    "SMOOTH_TIME (%.3f) exceeds maximum (%.1f) for"
+                    " pressure advance curve"
+                    % (new_smooth_time, PA_MAX_SMOOTH_TIME)
                 )
-            )
+            filament_area = self._get_filament_area()
+            try:
+                n_knots, vel_step, advances, slopes = _build_power_law_curve(
+                    pressure_advance,
+                    flow_exponent,
+                    min_flow,
+                    max_flow,
+                    filament_area,
+                )
+            except ValueError as e:
+                raise self.printer.command_error(str(e))
+            c_adv = ffi_main.new("double[]", advances)
+            c_slp = ffi_main.new("double[]", slopes)
+            espac = ffi_lib.extruder_set_pressure_advance_curve
+            if new_smooth_time != old_smooth_time:
+                toolhead.flush_step_generation()
+                ret = espac(
+                    self.sk_extruder,
+                    0.0,
+                    new_smooth_time,
+                    n_knots,
+                    vel_step,
+                    c_adv,
+                    c_slp,
+                )
+                if ret:
+                    raise self.printer.command_error(
+                        "Failed to set pressure advance curve (error %d)"
+                        % (ret,)
+                    )
+                motion_queuing = self.printer.lookup_object("motion_queuing")
+                motion_queuing.check_step_generation_scan_windows()
+            else:
+                def _apply_curve(print_time):
+                    ret = espac(
+                        self.sk_extruder,
+                        print_time,
+                        new_smooth_time,
+                        n_knots,
+                        vel_step,
+                        c_adv,
+                        c_slp,
+                    )
+                    if ret:
+                        logging.error(
+                            "extruder_set_pressure_advance_curve failed: %d",
+                            ret,
+                        )
+                toolhead.register_lookahead_callback(_apply_curve)
+        else:
+            espa = ffi_lib.extruder_set_pressure_advance
+            if new_smooth_time != old_smooth_time:
+                # Need full kinematic flush to change the smooth time
+                toolhead.flush_step_generation()
+                espa(self.sk_extruder, 0.0, pressure_advance, new_smooth_time)
+                motion_queuing = self.printer.lookup_object("motion_queuing")
+                motion_queuing.check_step_generation_scan_windows()
+            else:
+                toolhead.register_lookahead_callback(
+                    lambda print_time: espa(
+                        self.sk_extruder,
+                        print_time,
+                        pressure_advance,
+                        new_smooth_time,
+                    )
+                )
 
         self.pressure_advance = pressure_advance
         self.pressure_advance_smooth_time = smooth_time
+        self.pressure_advance_flow_exponent = flow_exponent
+        self._last_live_pa = None
+        if use_curve:
+            self.pressure_advance_min_flow = min_flow
+            self.pressure_advance_max_flow = max_flow
 
     cmd_SET_PRESSURE_ADVANCE_help = "Set pressure advance parameters"
 
@@ -149,22 +333,89 @@ class ExtruderStepper:
         extruder.extruder_stepper.cmd_SET_PRESSURE_ADVANCE(gcmd)
 
     def cmd_SET_PRESSURE_ADVANCE(self, gcmd):
-        pressure_advance = gcmd.get_float(
-            "ADVANCE", self.pressure_advance, minval=0.0
+        raw_advance = gcmd.get_float("ADVANCE", None, minval=0.0)
+        raw_exp = gcmd.get_float(
+            "FLOW_EXPONENT", None, minval=0.0, below=1.0
         )
-        smooth_time = gcmd.get_float(
+        raw_min_flow = gcmd.get_float("MIN_FLOW", None, above=0.0)
+        raw_max_flow = gcmd.get_float("MAX_FLOW", None, above=0.0)
+        raw_smooth_time = gcmd.get_float(
             "SMOOTH_TIME",
-            self.pressure_advance_smooth_time,
+            None,
             minval=0.0,
             maxval=get_danger_options().override_pressure_advance_smooth_time_max,
         )
-        self._set_pressure_advance(pressure_advance, smooth_time)
+        # Ignore plain ADVANCE= (e.g. from slicer G-code) while adaptive PA is
+        # active; pass FLOW_EXPONENT=0 to switch back to linear PA.
+        if (
+            self.pressure_advance_flow_exponent > 0.0
+            and raw_advance is not None
+            and raw_exp is None
+        ):
+            gcmd.respond_info(
+                "Adaptive PA active; ignoring ADVANCE=%.6f "
+                "(pass FLOW_EXPONENT=0 to switch to linear)" % (raw_advance,)
+            )
+            raw_advance = None
+            if raw_smooth_time is raw_min_flow is raw_max_flow is None:
+                return
+        flow_exponent = (
+            self.pressure_advance_flow_exponent if raw_exp is None else raw_exp
+        )
+        if raw_advance is not None:
+            pressure_advance = raw_advance
+        elif raw_exp == 0.0 and self.pressure_advance_flow_exponent > 0.0:
+            pressure_advance = self.config_pa
+        else:
+            pressure_advance = self.pressure_advance
+        min_flow = (
+            self.pressure_advance_min_flow
+            if raw_min_flow is None
+            else raw_min_flow
+        )
+        if raw_max_flow is not None:
+            max_flow = raw_max_flow
+        elif raw_exp is not None:
+            # New curve without explicit MAX_FLOW resets to the default range
+            # rather than inheriting a lower MAX_FLOW from an earlier command
+            max_flow = max(PA_CURVE_DEFAULT_MAX_FLOW, 2.0 * min_flow)
+        else:
+            max_flow = max(self.pressure_advance_max_flow, 2.0 * min_flow)
+        if pressure_advance and flow_exponent and max_flow <= min_flow:
+            raise gcmd.error(
+                "MAX_FLOW (%.2f) must be greater than MIN_FLOW (%.2f)"
+                % (max_flow, min_flow)
+            )
+        smooth_time = (
+            self.pressure_advance_smooth_time
+            if raw_smooth_time is None
+            else raw_smooth_time
+        )
+        self._set_pressure_advance(
+            pressure_advance,
+            smooth_time,
+            flow_exponent=flow_exponent,
+            min_flow=min_flow,
+            max_flow=max_flow,
+        )
 
         if get_danger_options().log_pressure_advance_changes:
-            msg = (
-                "pressure_advance: %.6f" % pressure_advance,
-                "pressure_advance_smooth_time: %.6f" % smooth_time,
-            )
+            if self.pressure_advance_flow_exponent:
+                msg = (
+                    "pressure_advance: %.6f" % self.pressure_advance,
+                    "pressure_advance_flow_exponent: %.4f"
+                    % self.pressure_advance_flow_exponent,
+                    "pressure_advance_min_flow: %.2f"
+                    % self.pressure_advance_min_flow,
+                    "pressure_advance_smooth_time: %.6f"
+                    % self.pressure_advance_smooth_time,
+                )
+            else:
+                msg = (
+                    "pressure_advance: %.6f" % self.pressure_advance,
+                    "pressure_advance_smooth_time: %.6f"
+                    % self.pressure_advance_smooth_time,
+                )
             self.printer.set_rollover_info(
                 self.name, "%s: %s" % (self.name, (" ".join(msg)))
             )

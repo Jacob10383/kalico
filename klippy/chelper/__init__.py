@@ -184,6 +184,9 @@ defs_kin_extruder = """
     void extruder_stepper_free(struct stepper_kinematics *sk);
     void extruder_set_pressure_advance(struct stepper_kinematics *sk
         , double print_time, double pressure_advance, double smooth_time);
+    int extruder_set_pressure_advance_curve(struct stepper_kinematics *sk
+        , double print_time, double smooth_time, int n, double vel_step
+        , const double *advance, const double *slope);
 """
 
 defs_kin_shaper = """
