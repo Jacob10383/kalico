@@ -58,6 +58,15 @@ config SERIAL_BAUD
     help
         Specify the baud rate of the serial port. This should be set
         to 250000. Read the FAQ before changing this value.
+config SERIAL_TX_BUFFER_SIZE
+    depends on SERIAL
+    int "Serial transmit buffer size" if LOW_LEVEL_OPTIONS
+    range 96 255
+    default 96
+    help
+        Size in bytes of the UART transmit buffer (96-255). Larger
+        values absorb bursts of bulk sensor responses on busy serial
+        links at the cost of extra RAM.
 
 # Generic configuration options for USB
 config USBSERIAL

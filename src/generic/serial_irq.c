@@ -15,9 +15,18 @@
 #include "serial_irq.h" // serial_enable_tx_irq
 
 #define RX_BUFFER_SIZE 192
+#ifdef CONFIG_SERIAL_TX_BUFFER_SIZE
+#define TX_BUFFER_SIZE CONFIG_SERIAL_TX_BUFFER_SIZE
+#else
+#define TX_BUFFER_SIZE 96
+#endif
+
+#if TX_BUFFER_SIZE < 96 || TX_BUFFER_SIZE > 255
+#error "CONFIG_SERIAL_TX_BUFFER_SIZE must be between 96 and 255"
+#endif
 
 static uint8_t receive_buf[RX_BUFFER_SIZE], receive_pos;
-static uint8_t transmit_buf[96], transmit_pos, transmit_max;
+static uint8_t transmit_buf[TX_BUFFER_SIZE], transmit_pos, transmit_max;
 
 DECL_CONSTANT("SERIAL_BAUD", CONFIG_SERIAL_BAUD);
 DECL_CONSTANT("RECEIVE_WINDOW", RX_BUFFER_SIZE);
