@@ -538,12 +538,18 @@ struct extruder_stepper {
     struct pa_window win;
 };
 
-// Return effective move print_time, treating the tail sentinel as +INFINITY
-// even before trapq_check_sentinels() refreshes its print_time from 0.
+// Return effective move print_time.  The tail sentinel stands in for the
+// null move trapq_add_move() will insert from the end of the last move, so
+// use that end time (its own print_time may still be a stale 0).
 static inline double
 pa_move_print_time(struct move *m, struct trapq *tq)
 {
-    return list_is_last(&m->node, &tq->moves) ? INFINITY : m->print_time;
+    if (!list_is_last(&m->node, &tq->moves))
+        return m->print_time;
+    struct move *prev = list_prev_entry(m, node);
+    if (list_is_first(&prev->node, &tq->moves))
+        return INFINITY;
+    return prev->print_time + prev->move_t;
 }
 
 // Map an active_print_time threshold s to the move-relative start time of the
