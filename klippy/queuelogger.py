@@ -29,8 +29,9 @@ class QueueHandler(logging.Handler):
             self.handleError(record)
 
 
-# Rotated logs are kept until they total this much, oldest deleted first
+# Rotated logs are kept until they exceed either limit, oldest deleted first
 LOG_RETENTION_BYTES = 256 * 1024 * 1024
+LOG_RETENTION_COUNT = 20
 ROTATED_SUFFIX = re.compile(
     r"\.\d{4}-\d{2}-\d{2}(_\d{2}-\d{2}-\d{2})?$", re.ASCII
 )
@@ -39,7 +40,7 @@ ROTATED_SUFFIX = re.compile(
 # Class to poll a queue in a background thread and log each message
 class QueueListener(logging.handlers.TimedRotatingFileHandler):
     def __init__(self, filename, rotate_log_at_restart):
-        # backupCount=0: old logs are pruned by total size, not by count
+        # backupCount=0: old logs are pruned in prune_rotated_logs (size + count)
         if rotate_log_at_restart:
             logging.handlers.TimedRotatingFileHandler.__init__(
                 self, filename, when="S", interval=60 * 60 * 24, backupCount=0
@@ -74,8 +75,9 @@ class QueueListener(logging.handlers.TimedRotatingFileHandler):
         self.rollover_info.clear()
 
     def prune_rotated_logs(self, keep):
-        # Keep the newest rotated logs that fit in LOG_RETENTION_BYTES. The
-        # log just rotated (keep) always stays: before NTP its mtime can be old.
+        # Keep the newest rotated logs within LOG_RETENTION_COUNT and
+        # LOG_RETENTION_BYTES. The log just rotated (keep) always stays:
+        # before NTP its mtime can be old.
         dirname, basename = os.path.split(self.baseFilename)
         rotated = []
         try:
@@ -96,12 +98,14 @@ class QueueListener(logging.handlers.TimedRotatingFileHandler):
                     rotated.append((st.st_mtime_ns, entry.path, st.st_size))
         except OSError:
             return
+        kept = sum(1 for _, path, _ in rotated if path == keep)
         total = sum(size for _, path, size in rotated if path == keep)
         for _, path, size in sorted(rotated, reverse=True):
             if path == keep:
                 continue
+            kept += 1
             total += size
-            if total > LOG_RETENTION_BYTES:
+            if kept > LOG_RETENTION_COUNT or total > LOG_RETENTION_BYTES:
                 try:
                     os.remove(path)
                 except OSError:
