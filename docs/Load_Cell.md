@@ -180,7 +180,7 @@ z_offset: 0.0
 
 - `drift_filter_cutoff_frequency: 0.5`\
   _Default Value: None (disabled)_\
-  Cutoff frequency in Hz for the continuous tare drift filter. Enables a filter on the MCU to track drift from bowden tubes and drag chains. Requires [SciPy](#installing-scipy). Setting this value too high can delay probe triggering and increase force on the toolhead.
+  Cutoff frequency in Hz for the continuous tare drift filter. Enables a filter on the MCU to track drift from bowden tubes and drag chains. Setting this value too high can delay probe triggering and increase force on the toolhead.
 
 - `z_offset: 0.0`\
   _Required_\
@@ -248,8 +248,6 @@ Load cell probes support automated calibrations with the `LOAD_CELL_PROBE_CALIBR
 `LOAD_CELL_PROBE_CALIBRATE CALIBRATION=DRIFT_FILTER`
 
 Calibrates the drift filter cutoff frequency. The drift filter removes slow force changes caused by bowden tube movement during probing, keeping the signal centered on zero.
-
-**Prerequisites:** This feature requires the SciPy library. See [Installing SciPy](#installing-scipy).
 
 The calibration moves from maximum Z to `horizontal_move_z` at each mesh point, recording force data. It tests increasing filter frequencies until drift is eliminated, then returns the lowest frequency that works at all positions.
 
@@ -413,16 +411,6 @@ Set this in the probe's config section; bed mesh and the other commands that pro
 ### Drift Filter (Continuous Taring)
 
 Load cell probes support a drift filter on the MCU that compensates for external forces such as bowden tubes and umbilical cables. If the probe triggers before touching the bed this is probably the reason why. This is sometimes called *continuous taring* and is intended for toolhead-mounted sensors experiencing variable external forces during a probe.
-
-#### Installing SciPy
-
-The filter is off by default. The [SciPy](https://scipy.org/) library is required to compute the filter coefficients from configuration values. It needs to be installed in the klipper virtual environment. Usually: 
-
-```bash
-~/klippy-env/bin/pip install scipy
-```
-
-Pre-compiled builds are available for Python 3 on 32-bit Raspberry Pi systems.
 
 #### Filter Tuning
 

@@ -6363,9 +6363,9 @@ sensor_type:
 #   The force that the probe will trigger at. 75g is the default.
 #drift_filter_cutoff_frequency: 0.8
 #   Enable optional continuous taring while homing & probing to reject drift.
-#   The value is a frequency, in Hz, below which drift will be ignored. This
-#   option requires the SciPy library. Can be automatically calibrated using 
-#   `LOAD_CELL_PROBE_CALIBRATE CALIBRATION=DRIFT_FILTER`. 
+#   The value is a frequency, in Hz, below which drift will be ignored. Can be
+#   automatically calibrated using
+#   `LOAD_CELL_PROBE_CALIBRATE CALIBRATION=DRIFT_FILTER`.
 #   See [Drift Filter Calibration](Load_Cell.md#drift-filter-calibration).
 #   Default: None
 #drift_filter_delay: 2
@@ -6374,16 +6374,14 @@ sensor_type:
 #   is 2.
 #buzz_filter_cutoff_frequency: 100.0
 #   The value is a frequency, in Hz, above which high frequency noise in the
-#   load cell will be filtered out. This option requires the SciPy
-#   library. Default: None
+#   load cell will be filtered out. Default: None
 #buzz_filter_delay: 2
 #   The delay, or 'order', of the buzz filter. This controls the number of
 #   samples required to make a trigger detection. Can be 1 or 2, the default
 #   is 2.
 #notch_filter_frequencies: 50, 60
 #   1 or 2 frequencies, in Hz, to filter out of the load cell data. This is
-#   intended to reject power line noise. This option requires the SciPy
-#   library.  Default: None
+#   intended to reject power line noise. Default: None
 #notch_filter_quality: 2.0
 #   Controls how narrow the range of frequencies are that the notch filter
 #   removes. Larger numbers produce a narrower filter. Minimum value is 0.5 and

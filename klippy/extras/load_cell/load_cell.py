@@ -484,10 +484,12 @@ class LoadCellSampleCollector:
             self._completion = self._reactor.completion()
             result = self._completion.wait(waketime=wake_time)
             if result is None:
-                self._finish_collecting()
+                samples, err = self._finish_collecting()
+                errors, overflows = err if err else (0, 0)
                 raise self._printer.command_error(
-                    f"LoadCellSampleCollector timed out! Errors: {self._errors},"
-                    f" Overflows: {self._overflows}"
+                    f"LoadCellSampleCollector timed out! Collected "
+                    f"{len(samples)} samples, Errors: {errors},"
+                    f" Overflows: {overflows}"
                 )
         return self._finish_collecting()
 
@@ -674,29 +676,37 @@ class LoadCell:
         if data is None:
             return None
         samples = []
+        tare_counts = self.tare_counts
+        counts_to_grams = self.counts_to_grams
+        channel_count = self.channel_count
         for row in data:
-            channel_counts = row[1:][::2]
-            if len(channel_counts) != self.channel_count:
+            if channel_count == 1 and len(row) == 3:
+                counts = row[1]
+                grams = counts_to_grams(counts)
+                samples.append(
+                    (row[0], grams, counts, tare_counts, grams, counts)
+                )
+                continue
+            channel_counts = row[1::2]
+            if len(channel_counts) != channel_count:
                 logging.info(
                     f"Missing Sensor Channels! Expected: "
-                    f"{self.channel_count}, found "
+                    f"{channel_count}, found "
                     f"{len(channel_counts)}"
                 )
             sum_counts = sum(channel_counts)
             sample = [
                 row[0],
-                self.counts_to_grams(sum_counts),
+                counts_to_grams(sum_counts),
                 sum_counts,
-                self.tare_counts,
+                tare_counts,
             ]
             for idx, counts in enumerate(channel_counts):
                 sample.append(
-                    self.counts_to_grams(
-                        counts, ZeroReference.TARE, channel=idx
-                    )
+                    counts_to_grams(counts, ZeroReference.TARE, channel=idx)
                 )
                 sample.append(counts)
-            samples.append(sample)
+            samples.append(tuple(sample))
         msg = {"data": samples, "errors": errors, "overflows": overflows}
         self.clients.send(msg)
         return True

@@ -1117,12 +1117,6 @@ class DriftFilterCalibration:
             )
 
     def calibrate(self, gcmd: GCodeCommand):
-        try:
-            import scipy.signal as signal
-
-            _ = signal
-        except:
-            raise gcmd.error("Drift Filter requires the SciPy module")
         toolhead: ToolHead = self._printer.lookup_object("toolhead")
         kinematics = toolhead.get_kinematics()
         eventtime = self._printer.get_reactor().monotonic()
@@ -1269,16 +1263,42 @@ class DriftFilterCalibration:
 
     @staticmethod
     def _apply_drift_filter(force_data, cutoff_freq, sampling_rate):
-        import scipy.signal as signal
-
-        sos = signal.butter(
-            1, cutoff_freq, fs=sampling_rate, btype="highpass", output="sos"
+        b0, _b1, _b2, _a0, a1, _a2 = sos_filter.butter_sos(
+            1, cutoff_freq, "highpass", sampling_rate
         )
-        # use zi to immediately have the filter start in a steady state at 0
-        zi = signal.sosfilt_zi(sos)
-        zi = zi * force_data[0]
-        filtered_data, zo = signal.sosfilt(sos, force_data, zi=zi)
-        return filtered_data
+        n = len(force_data)
+        if n == 0:
+            return np.empty(0, dtype=np.float64)
+        # Steady-state initialization at force_data[0] starts the output at 0
+        # with recurrence y[i] = alpha * y[i - 1] + b0 * (x[i] - x[i - 1]).
+        alpha = -a1
+        u = np.empty(n, dtype=np.float64)
+        u[0] = 0.0
+        if n > 1:
+            u[1:] = b0 * np.diff(force_data)
+        out = np.empty(n, dtype=np.float64)
+        chunk = (
+            min(n, int(math.log(16.0) / max(-math.log(alpha), 1e-12)))
+            if 0.0 < alpha < 1.0
+            else 0
+        )
+        if chunk >= 32:
+            powers = alpha ** np.arange(1, chunk + 1, dtype=np.float64)
+            inv_powers = 1.0 / powers
+            y_prev = 0.0
+            for start in range(0, n, chunk):
+                seg = u[start : start + chunk]
+                m = len(seg)
+                out[start : start + m] = powers[:m] * (
+                    y_prev + np.cumsum(seg * inv_powers[:m])
+                )
+                y_prev = out[start + m - 1]
+        else:
+            y_prev = 0.0
+            for i in range(n):
+                y_prev = alpha * y_prev + u[i]
+                out[i] = y_prev
+        return out
 
     def _run_calibration(
         self,
