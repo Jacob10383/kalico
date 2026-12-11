@@ -1084,6 +1084,16 @@ class MCUConnectHelper:
             },
         )
 
+    def _handle_creality_tomfoolery(self, params):
+        # Stock K2 MCUs send "fakeshutdown" for "ADC out of range" and keep
+        # running. Shut down for real.
+        if self._is_shutdown:
+            return
+        self._handle_shutdown(dict(params, static_string_id="ADC out of range"))
+        self._reactor.register_async_callback(
+            lambda e: self._shutdown(force=True)
+        )
+
     def _handle_starting(self, params):
         if not self._is_shutdown and not self._mcu.is_non_critical:
             self._printer.invoke_async_shutdown(
@@ -1186,6 +1196,9 @@ class MCUConnectHelper:
         self._emergency_stop_cmd = self._mcu.lookup_command("emergency_stop")
         self._mcu.register_response(self._handle_shutdown, "shutdown")
         self._mcu.register_response(self._handle_shutdown, "is_shutdown")
+        self._mcu.register_response(
+            self._handle_creality_tomfoolery, "fakeshutdown"
+        )
         self._mcu.register_response(self._handle_starting, "starting")
 
     def _analyze_shutdown(self, msg, details):
