@@ -867,6 +867,9 @@ class MCURestartHelper:
     def check_restart_on_crc_mismatch(self):
         self._check_restart("CRC mismatch")
 
+    def check_restart_on_shutdown(self):
+        self._check_restart("MCU shutdown at connect")
+
     def check_restart_on_send_config(self):
         if self._restart_method == "rpi_usb":
             # Only configure mcu after usb power reset
@@ -1463,7 +1466,7 @@ class MCUConfigHelper:
                 )
             raise
 
-    def _send_get_config(self):
+    def _send_get_config(self, allow_restart=False):
         get_config_cmd = self._mcu.lookup_query_command(
             "get_config",
             "config is_config=%c crc=%u is_shutdown=%c move_count=%hu",
@@ -1477,6 +1480,9 @@ class MCUConfigHelper:
                 % (self._name, self._conn_helper.get_shutdown_msg())
             )
         if config_params["is_shutdown"]:
+            if allow_restart:
+                restart_helper = self._conn_helper.get_restart_helper()
+                restart_helper.check_restart_on_shutdown()
             raise error(
                 "Can not update MCU '%s' config as it is shutdown"
                 % (self._name,)
@@ -1495,10 +1501,10 @@ class MCUConfigHelper:
         if self._mcu.non_critical_disconnected:
             self._mcu.schedule_non_critical_reconnect()
             return
-        self.connect_config()
+        self.connect_config(allow_restart=True)
 
-    def connect_config(self):
-        config_params = self._send_get_config()
+    def connect_config(self, allow_restart=False):
+        config_params = self._send_get_config(allow_restart=allow_restart)
         if not config_params["is_config"]:
             restart_helper = self._conn_helper.get_restart_helper()
             restart_helper.check_restart_on_send_config()
