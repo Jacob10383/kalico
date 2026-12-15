@@ -1513,6 +1513,8 @@ class PrinterHeaters:
             return
 
         def check(eventtime):
+            if gcmd is not None and gcmd.is_cancelled():
+                return False
             self.gcode.respond_raw(self._get_temp(eventtime))
             return heater.check_busy(eventtime)
 
@@ -1549,6 +1551,8 @@ class PrinterHeaters:
             return
 
         def check(eventtime):
+            if gcmd.is_cancelled():
+                return False
             temp, _ = sensor.get_temp(eventtime)
             if temp >= min_temp and temp <= max_temp:
                 return False

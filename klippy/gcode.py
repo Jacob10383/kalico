@@ -99,9 +99,10 @@ class GCodeContext(Protocol):
 
 
 class GCodeContextRoot(GCodeContext):
-    def __init__(self, mutex: ReactorMutex):
+    def __init__(self, mutex: ReactorMutex, cancel_flag=None):
         self._mutex = mutex
         self._owns_mutex = False
+        self._cancel_flag = cancel_flag
 
     def get_root(self) -> GCodeContext:
         return self
@@ -199,6 +200,7 @@ class GCodeContextScope(GCodeContext):
 class GCodeContextLegacy(GCodeContext):
     def __init__(self, mutex: ReactorMutex):
         self._mutex = mutex
+        self._cancel_flag = None
 
     def get_root(self) -> GCodeContext:
         return self
@@ -263,20 +265,37 @@ class GCodeCommand:
             self._command, self._commandline, self._params.copy()
         )
 
-    def run_script(self, script):
+    @staticmethod
+    def _cancellable_lines(lines, cancel_flag):
+        for line in lines:
+            if cancel_flag[0]:
+                return
+            yield line
+
+    def run_script(self, script, cancellable=False):
         """Run nested commands in a context wrapping this command's context."""
         self._context._check_valid()
+        commands = script.split("\n")
+        if cancellable and len(commands) > 1 and not self._context.is_nested():
+            cancel_flag = self._context.get_root()._cancel_flag
+            if cancel_flag is not None:
+                commands = self._cancellable_lines(commands, cancel_flag)
         context = GCodeContextScope(
             self._context, self._gcode.get_interrupt_token()
         )
         try:
             self._gcode._process_commands(
-                script.split("\n"),
+                commands,
                 ack_callback=None,
                 context=context,
             )
         finally:
             context.invalidate()
+
+    def is_cancelled(self):
+        self._context._check_valid()
+        cancel_flag = self._context.get_root()._cancel_flag
+        return cancel_flag is not None and cancel_flag[0]
 
     def without_lock(self) -> ContextManager[None]:
         """Release the shared G-code mutex until the context exits."""
@@ -703,11 +722,11 @@ class GCodeDispatch:
             context=GCodeContextLegacy(self.mutex),
         )
 
-    def run_script(self, script):
+    def run_script(self, script, cancel_flag=None):
         self._process_commands(
             script.split("\n"),
             ack_callback=None,
-            context=GCodeContextRoot(self.mutex),
+            context=GCodeContextRoot(self.mutex, cancel_flag=cancel_flag),
         )
 
     def run_interactive_script(self, script, ack_callback=None):

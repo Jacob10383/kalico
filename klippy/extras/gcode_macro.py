@@ -236,8 +236,8 @@ class TemplateWrapperJinja:
             logging.exception(msg)
             raise self.gcode.error(msg)
 
-    def run_gcode(self, gcmd, context=None):
-        gcmd.run_script(self.render(context))
+    def run_gcode(self, gcmd, context=None, cancellable=False):
+        gcmd.run_script(self.render(context), cancellable=cancellable)
 
     def run_gcode_from_command(self, context=None):
         # Compatibility entry point without an inherited execution context.
@@ -267,7 +267,7 @@ class TemplateWrapperPython:
             logging.exception(msg)
             raise self.gcode.error(msg)
 
-    def run_gcode(self, gcmd, context=None):
+    def run_gcode(self, gcmd, context=None, cancellable=False):
         self._run_gcode(gcmd.run_script, gcmd.get_interrupt_token(), context)
 
     def _run_gcode(self, run_script, interrupt_token, context):
@@ -607,7 +607,7 @@ class GCodeMacro:
         kwparams["rawparams"] = gcmd.get_raw_command_parameters()
         self.in_script = True
         try:
-            self.template.run_gcode(gcmd, kwparams)
+            self.template.run_gcode(gcmd, kwparams, cancellable=True)
         finally:
             self.in_script = False
 

@@ -14,6 +14,7 @@ class PauseResume:
         self.is_paused = False
         self.sd_paused = False
         self.pause_command_sent = False
+        self.cancel_in_progress = False
         self.printer.register_event_handler(
             "klippy:connect", self.handle_connect
         )
@@ -46,9 +47,21 @@ class PauseResume:
         self.v_sd = self.printer.lookup_object("virtual_sdcard", None)
 
     def _handle_cancel_request(self, web_request):
-        self.gcode.run_script("CANCEL_PRINT")
+        if self.cancel_in_progress:
+            return
+        self.cancel_in_progress = True
+        if self.v_sd is not None:
+            self.v_sd.request_cancel()
+        try:
+            self.gcode.run_script("CANCEL_PRINT")
+        finally:
+            self.cancel_in_progress = False
+            if self.v_sd is not None and self.v_sd.cancel_requested:
+                self.v_sd.do_cancel()
 
     def _handle_pause_request(self, web_request):
+        if self.cancel_in_progress:
+            return
         self.gcode.run_script("PAUSE")
 
     def _handle_resume_request(self, web_request):
@@ -112,12 +125,16 @@ class PauseResume:
     )
 
     def cmd_CLEAR_PAUSE(self, gcmd):
-        self.is_paused = self.pause_command_sent = False
+        self.is_paused = self.pause_command_sent = self.sd_paused = False
 
     cmd_CANCEL_PRINT_help = "Cancel the current print"
 
     def cmd_CANCEL_PRINT(self, gcmd):
-        if self.is_sd_active() or self.sd_paused:
+        if (
+            self.is_sd_active()
+            or self.sd_paused
+            or (self.v_sd is not None and self.v_sd.cancel_requested)
+        ):
             self.v_sd.do_cancel()
         else:
             gcmd.respond_info("action:cancel")

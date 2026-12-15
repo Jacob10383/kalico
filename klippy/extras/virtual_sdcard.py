@@ -40,6 +40,8 @@ class VirtualSD:
         # Work timer
         self.reactor = self.printer.get_reactor()
         self.must_pause_work = self.cmd_from_sd = False
+        self.cancel_requested = False
+        self._cancel_flag = None
         self.next_file_position = 0
         self.work_timer = None
         self.prefetch_stop = None
@@ -155,11 +157,21 @@ class VirtualSD:
         if self.work_timer is not None:
             raise self.gcode.error("SD busy")
         self.must_pause_work = False
+        self.cancel_requested = False
         self.work_timer = self.reactor.register_timer(
             self.work_handler, self.reactor.NOW
         )
 
+    def request_cancel(self):
+        if self.work_timer is None or self.current_file is None:
+            return
+        self.must_pause_work = True
+        self.cancel_requested = True
+        if self._cancel_flag is not None:
+            self._cancel_flag[0] = True
+
     def do_cancel(self):
+        self.cancel_requested = False
         if self.current_file is not None:
             self.do_pause()
             self.current_file.close()
@@ -172,6 +184,7 @@ class VirtualSD:
         raise gcmd.error("SD write not supported")
 
     def _reset_file(self):
+        self.cancel_requested = False
         if self.current_file is not None:
             self.do_pause()
             self.current_file.close()
@@ -337,6 +350,7 @@ class VirtualSD:
         try:
             return self._work_handler(eventtime)
         finally:
+            self._cancel_flag = None
             self._stop_prefetch()
 
     def _work_handler(self, eventtime):
@@ -349,6 +363,8 @@ class VirtualSD:
             self.work_timer = None
             return self.reactor.NEVER
         self._start_prefetch()
+        cancel_flag = [False]
+        self._cancel_flag = cancel_flag
         self.print_stats.note_start()
         gcode_mutex = self.gcode.get_mutex()
         partial_input = ""
@@ -388,9 +404,16 @@ class VirtualSD:
                 next_file_position = self.file_position + len(line) + 1
             self.next_file_position = next_file_position
             try:
-                self.gcode.run_script(line)
+                self.gcode.run_script(line, cancel_flag=cancel_flag)
             except self.gcode.error as e:
+                if cancel_flag[0]:
+                    # CANCEL_PRINT runs next and ends the print.
+                    break
                 error_message = str(e)
+                self.cancel_requested = False
+                self.work_timer = None
+                self.cmd_from_sd = False
+                self.print_stats.note_error(error_message)
                 try:
                     self.gcode.run_script(self.on_error_gcode.render())
                 except:
@@ -400,6 +423,8 @@ class VirtualSD:
                 logging.exception("virtual_sdcard dispatch")
                 break
             self.cmd_from_sd = False
+            if cancel_flag[0]:
+                break
             self.file_position = self.next_file_position
             # Do we need to skip around?
             if self.next_file_position != next_file_position:
@@ -414,12 +439,13 @@ class VirtualSD:
         logging.info("Exiting SD card print (position %d)", self.file_position)
         self.work_timer = None
         self.cmd_from_sd = False
-        if error_message is not None:
-            self.print_stats.note_error(error_message)
-        elif self.current_file is not None:
-            self.print_stats.note_pause()
-        else:
-            self.print_stats.note_complete()
+        if error_message is None and not (
+            cancel_flag[0] or self.cancel_requested
+        ):
+            if self.current_file is not None:
+                self.print_stats.note_pause()
+            else:
+                self.print_stats.note_complete()
         return self.reactor.NEVER
 
 

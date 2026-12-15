@@ -1333,9 +1333,15 @@ class ProbePointsHelper:
             with multi_probe_session(probe, ProbingContext(gcmd=gcmd)):
                 while True:
                     self._check_cancelled(gcmd)
+                    if gcmd.is_cancelled():
+                        if self.results:
+                            self._lift_toolhead()
+                        self.results = []
+                        break
                     done = self._move_next()
                     self._check_cancelled(gcmd)
-                    if done:
+                    if done or gcmd.is_cancelled():
+                        self.results = []
                         break
                     pos = probe.run_probe(gcmd, self._active_retry_session)
                     self._check_cancelled(gcmd)
