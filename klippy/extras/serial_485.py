@@ -1,7 +1,10 @@
 # Copyright (C) 2026  36573259+Jacob10383@users.noreply.github.com
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import errno
+import fcntl
 import logging
 import os
+import struct
 import threading
 import time
 from collections import deque
@@ -11,9 +14,16 @@ from contextlib import contextmanager
 PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
 PACK_LEN_MAX = 255
-# Belt MCUs delimit frames by 6 ms of bus silence.
+# Belts buffer all bus traffic and reset their 32-byte buffer after ~6 ms idle.
 BELT_ADDRS = (0x21, 0x22)
+BUS_IDLE = 0.008
 BELT_BUS_IDLE = 0.008
+BUS_IDLE_TIMEOUT = 0.05
+CFS_ASSIGN_FUNC = 0xA0
+CFS_ASSIGN_REPLIES = 3
+TIOCSERGETLSR = 0x5459
+TIOCSER_TEMT = 0x01
+TX_EMPTY_LIMIT = 0.05
 # A gate file with no updater running for GATE_STALE_TIME is left behind
 GATE_POLL_TIME = 0.1
 GATE_STALE_TIME = 2.0
@@ -524,9 +534,7 @@ class Serial_485_Wrapper:
                 if not data:
                     continue
 
-                now = time.monotonic()
-                if now > getattr(self, "_last_bus_activity", 0.0):
-                    self._last_bus_activity = now
+                self._mark_bus_activity(time.monotonic())
                 self._stats["rx_bytes"] += len(data)
                 self._feed_rx(data)
         finally:
@@ -835,13 +843,30 @@ class Serial_485_Wrapper:
                     self._disconnect("send_error")
                     raise
 
+                if not pending.expect_response:
+                    # An early reply must not shorten the settle time.
+                    self._wait_tx_empty()
+                    settle_end = time.monotonic() + pending.timeout
+                    pending.response = self._wait_for_response(
+                        request["addr"], request["func"], pending.timeout,
+                        count_timeout=False)
+                    remaining = settle_end - time.monotonic()
+                    if remaining > 0.0:
+                        self._stop_request_worker.wait(remaining)
+                    return
+
                 response = self._wait_for_response(
-                    request["addr"], request["func"], pending.timeout,
-                    count_timeout=pending.expect_response)
-                if response is not None or not pending.expect_response:
+                    request["addr"], request["func"], pending.timeout)
+                if response is not None:
+                    if request["func"] == CFS_ASSIGN_FUNC:
+                        # Reserve wire time for the duplicate A0 replies.
+                        extra_bytes = (CFS_ASSIGN_REPLIES - 1) * len(response)
+                        self._mark_bus_activity(
+                            time.monotonic() + self._wire_time(extra_bytes))
                     pending.response = response
                     return
 
+                self._wait_tx_empty()
                 _klog(
                     "timeout waiting for response id=%d attempt=%d/%d "
                     "addr=0x%02x func=0x%02x",
@@ -850,27 +875,58 @@ class Serial_485_Wrapper:
 
         pending.response = None
 
-    def _wait_for_bus_idle(self, addr):
-        if addr not in BELT_ADDRS:
-            return
-        while not self._stop_request_worker.is_set():
-            remaining = (
-                getattr(self, "_last_bus_activity", 0.0)
-                + BELT_BUS_IDLE - time.monotonic()
-            )
-            if remaining <= 0.0:
+    def _wire_time(self, byte_count):
+        return byte_count * 10.0 / self.baud  # 8N1
+
+    def _mark_bus_activity(self, when):
+        with self._rx_cond:
+            self._last_bus_activity = max(self._last_bus_activity, when)
+
+    def _wait_tx_empty(self):
+        """Wait for the UART to finish transmitting."""
+        serial_dev = self._serial
+        if serial_dev is None:
+            raise RuntimeError("serial485 transport is not connected")
+        fd = serial_dev.fileno()
+        deadline = time.monotonic() + TX_EMPTY_LIMIT
+        while True:
+            try:
+                lsr = struct.unpack("I", fcntl.ioctl(
+                    fd, TIOCSERGETLSR, struct.pack("I", 0)))[0]
+            except OSError as exc:
+                # Ports without line status use the wire-time estimate.
+                if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
+                    return
+                raise
+            if lsr & TIOCSER_TEMT:
+                self._mark_bus_activity(time.monotonic())
                 return
-            self._stop_request_worker.wait(remaining)
+            if time.monotonic() >= deadline:
+                self._stats["send_errors"] += 1
+                raise RuntimeError("serial485 transmitter stayed busy")
+            time.sleep(0.0005)
+
+    def _wait_for_bus_idle(self, addr):
+        idle = BELT_BUS_IDLE if addr in BELT_ADDRS else BUS_IDLE
+        deadline = time.monotonic() + BUS_IDLE_TIMEOUT
+        while not self._stop_request_worker.is_set():
+            now = time.monotonic()
+            with self._rx_cond:
+                quiet_at = self._last_bus_activity + idle
+            if now >= quiet_at:
+                return
+            if now >= deadline:
+                self._stats["timeouts"] += 1
+                raise RuntimeError("serial485 bus stayed busy")
+            self._stop_request_worker.wait(min(quiet_at, deadline) - now)
+        raise self._request_stop_error or RuntimeError("serial485 worker stopped")
 
     def _write_frame(self, wire_frame):
         serial_dev = self._serial
         if serial_dev is None:
             raise RuntimeError("serial485 transport is not connected")
         serial_dev.write(wire_frame)
-        serial_dev.flush()
-        now = time.monotonic()
-        if now > getattr(self, "_last_bus_activity", 0.0):
-            self._last_bus_activity = now
+        self._mark_bus_activity(time.monotonic() + self._wire_time(len(wire_frame)))
         self._stats["tx_frames"] += 1
         self._stats["tx_bytes"] += len(wire_frame)
 
