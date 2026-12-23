@@ -867,6 +867,8 @@ class PrinterConfig:
     def cmd_SAVE_CONFIG(self, gcmd):
         if not self.autosave.fileconfig.sections():
             return
+        # Saving blocks the reactor, which would starve queued moves
+        self.printer.lookup_object("toolhead").wait_moves()
         gcode = self.printer.lookup_object("gcode")
         # Create string containing autosave data
         autosave_data = self._build_config_string(self.autosave)

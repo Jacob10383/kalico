@@ -1,5 +1,6 @@
 import pathlib
 import typing
+from unittest import mock
 
 import pytest
 from klippy_testing import PrinterShim, Restart
@@ -21,8 +22,17 @@ def test_autosave_includes(
         assert pconfig.status_save_pending == {
             "danger_options": {"temp_ignore_limits": "False"}
         }
+        # Queued moves must finish before the file is written
+        original = (config_root / "printer.cfg").read_text()
+        toolhead = mock.Mock()
+        toolhead.wait_moves.side_effect = lambda: written.append(
+            (config_root / "printer.cfg").read_text() != original
+        )
+        written = []
+        printer.add_object("toolhead", toolhead)
         with pytest.raises(Restart):
             printer.call("SAVE_CONFIG")
+        assert written and not written[0]
 
     with PrinterShim(start_args) as printer:
         config = printer.load_config()

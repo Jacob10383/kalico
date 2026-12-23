@@ -566,6 +566,16 @@ class GCodeDispatch:
             )
         prev_values[value] = func
 
+    def set_mux_default(self, cmd, key, value):
+        """Use a registered handler for calls that omit the selector."""
+        mux = self.mux_commands.get(cmd)
+        if mux is None or mux[0] != key or value not in mux[1]:
+            raise self.printer.config_error(
+                "No handler registered for %s %s=%s" % (cmd, key, value)
+            )
+        handlers = mux[1]
+        handlers[None] = handlers[value]
+
     def get_command_help(self):
         return dict(self.gcode_help)
 

@@ -299,12 +299,16 @@ class ResonanceTestExecutor:
             last_t = next_t
             last_v = v
             last_freq = freq
+            if gcmd.is_cancelled():
+                break
         if last_v:
             # Decelerate to a stop, continuing in the direction of motion
             d_decel = 0.5 * last_v * abs(last_v) / old_max_accel
             decel_X, decel_Y = axis.get_point(d_decel)
             toolhead.set_max_velocities(None, old_max_accel, None, None)
             toolhead.move([X + decel_X, Y + decel_Y] + tpos[2:], abs(last_v))
+        if gcmd.is_cancelled():
+            raise gcmd.error("Resonance test cancelled")
 
 
 class ResonanceTester:
@@ -419,9 +423,12 @@ class ResonanceTester:
 
                 # Generate moves
                 test_seq = self.generator.gen_test()
-                self.executor.run_test(test_seq, axis, gcmd)
+                try:
+                    self.executor.run_test(test_seq, axis, gcmd)
+                finally:
+                    for chip_axis, aclient, chip_name in raw_values:
+                        aclient.finish_measurements()
                 for chip_axis, aclient, chip_name in raw_values:
-                    aclient.finish_measurements()
                     if raw_name_suffix is not None:
                         raw_name = self.get_filename(
                             "raw_data",
