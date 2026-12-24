@@ -4,6 +4,7 @@ import errno
 import fcntl
 import logging
 import os
+import select
 import struct
 import threading
 import time
@@ -15,9 +16,7 @@ PACK_HEAD = 0xF7
 PACK_LEN_MIN = 3          # header/status + func + trailing wire crc
 PACK_LEN_MAX = 255
 # Belts buffer all bus traffic and reset their 32-byte buffer after ~6 ms idle.
-BELT_ADDRS = (0x21, 0x22)
 BUS_IDLE = 0.008
-BELT_BUS_IDLE = 0.008
 BUS_IDLE_TIMEOUT = 0.05
 CFS_ASSIGN_FUNC = 0xA0
 CFS_ASSIGN_REPLIES = 3
@@ -366,7 +365,7 @@ class Serial_485_Wrapper:
             dev = serial.Serial(
                 port=self.serial_port,
                 baudrate=self.baud,
-                timeout=self.read_timeout,
+                timeout=0,
                 write_timeout=self.write_timeout,
                 bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE,
@@ -522,23 +521,27 @@ class Serial_485_Wrapper:
                 if serial_dev is None:
                     break
                 try:
-                    waiting = getattr(serial_dev, "in_waiting", 0)
-                    data = serial_dev.read(max(1, min(self.read_chunk, waiting or 1)))
+                    if select.select([serial_dev], [], [], self.read_timeout)[0]:
+                        self._read_available(serial_dev)
                 except Exception:
                     if self._stop_reader.is_set():
                         break
                     self._stats["reader_errors"] += 1
                     _klog("reader failure", level=logging.exception)
                     break
+        finally:
+            pass
 
-                if not data:
-                    continue
-
+    def _read_available(self, serial_dev):
+        """Read and queue under one lock so a timeout can't miss a reply."""
+        with self._rx_cond:
+            if self._stop_reader.is_set() or serial_dev is not self._serial:
+                return
+            data = serial_dev.read(self.read_chunk)
+            if data:
                 self._mark_bus_activity(time.monotonic())
                 self._stats["rx_bytes"] += len(data)
                 self._feed_rx(data)
-        finally:
-            pass
 
     def _feed_rx(self, data):
         self._rx_buffer.extend(data)
@@ -629,6 +632,7 @@ class Serial_485_Wrapper:
 
     def _clear_pending_frames(self):
         with self._rx_cond:
+            self._rx_buffer.clear()
             count = len(self._rx_frames)
             if count:
                 self._rx_frames.clear()
@@ -653,6 +657,7 @@ class Serial_485_Wrapper:
     def _wait_for_response(
             self, request_addr, request_func, timeout, count_timeout=True):
         deadline = time.monotonic() + timeout
+        final_read = False
         with self._rx_cond:
             while True:
                 if self._stop_request_worker.is_set():
@@ -677,6 +682,14 @@ class Serial_485_Wrapper:
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
+                    if not final_read and self._serial is not None:
+                        # After a stall the reply can still be in the port
+                        final_read = True
+                        try:
+                            self._read_available(self._serial)
+                        except Exception:
+                            pass  # the reader thread reports it
+                        continue
                     if count_timeout:
                         self._stats["timeouts"] += 1
                     return None
@@ -830,7 +843,7 @@ class Serial_485_Wrapper:
         for attempt in range(1, pending.attempts + 1):
             with self._tx_lock:
                 self._ensure_connected()
-                self._wait_for_bus_idle(request["addr"])
+                self._wait_for_bus_idle()
                 self._clear_pending_frames()
                 try:
                     self._write_frame(request["wire"])
@@ -906,13 +919,12 @@ class Serial_485_Wrapper:
                 raise RuntimeError("serial485 transmitter stayed busy")
             time.sleep(0.0005)
 
-    def _wait_for_bus_idle(self, addr):
-        idle = BELT_BUS_IDLE if addr in BELT_ADDRS else BUS_IDLE
+    def _wait_for_bus_idle(self):
         deadline = time.monotonic() + BUS_IDLE_TIMEOUT
         while not self._stop_request_worker.is_set():
             now = time.monotonic()
             with self._rx_cond:
-                quiet_at = self._last_bus_activity + idle
+                quiet_at = self._last_bus_activity + BUS_IDLE
             if now >= quiet_at:
                 return
             if now >= deadline:
